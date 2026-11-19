@@ -1,0 +1,7 @@
+.git
+.gitattributes
+README.md
+LICENSE
+setup.sh
+migrate-to-docker.sh
+weather-parser.init

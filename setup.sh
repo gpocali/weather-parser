@@ -1,21 +1,22 @@
 #!/bin/sh
+set -e
 
-# Setup/Teardown Engine for Weather Parser Service
+# Setup/Update/Teardown Engine for Dockerized Weather Parser Service
 CONFIG_PATH="/opt/weather-parser.conf"
-BIN_PATH="/usr/libexec/weather-parser.php"
+PERSISTENT_DIR="/opt/weather-parser"
+SSL_CERT_DIR="/opt/weather-parser/certs"
 INIT_PATH="/etc/init.d/weather-parser"
 REPO_SRC_DIR="/etc/weather-parser"
+IMAGE_NAME="weather-parser:latest"
+CONTAINER_NAME="weather-parser"
 
 # Remote Tracking Git Repository
 GIT_REPO_URL="https://github.com/gpocali/weather-parser.git"
 
-install_dependencies() {
-    echo "==> Verifying System Prerequisites and Installing Dependencies..."
-    apk update
-    apk add php php-simplexml php-openssl php-json darkhttpd git terminus-font
-
-    echo "==> Generating Default Configuration (New York City)..."
-    cat << EOF > "$CONFIG_PATH"
+ensure_config() {
+    if [ ! -f "$CONFIG_PATH" ]; then
+        echo "==> Generating Default Persistent Configuration ($CONFIG_PATH)..."
+        cat << EOF > "$CONFIG_PATH"
 # Weather Parser Configuration
 # PLEASE EDIT THIS FILE TO SET YOUR SPECIFIC LOCATION AND PREFERENCES
 TIMEZONE="US/Eastern"
@@ -23,45 +24,70 @@ LATITUDE="40.7128"
 LONGITUDE="-74.0060"
 OUTPUT_DIR="/var/www/weather"
 WEB_PORT="8080"
+HTTPS_PORT="8443"
+SSL_CERT_DIR="$SSL_CERT_DIR"
 GIT_REPO="$GIT_REPO_URL"
 EOF
+    else
+        echo "==> Preserving existing persistent configuration at $CONFIG_PATH..."
+        if [ -s "$CONFIG_PATH" ] && [ -n "$(tail -c 1 "$CONFIG_PATH")" ]; then
+            printf '\n' >> "$CONFIG_PATH"
+        fi
+        if ! grep -q '^HTTPS_PORT=' "$CONFIG_PATH"; then
+            echo 'HTTPS_PORT="8443"' >> "$CONFIG_PATH"
+        fi
+        if ! grep -q '^SSL_CERT_DIR=' "$CONFIG_PATH"; then
+            echo "SSL_CERT_DIR=\"$SSL_CERT_DIR\"" >> "$CONFIG_PATH"
+        fi
+    fi
 
-    echo "==> Configuring Alpine LBU Tracking for /opt configuration..."
+    . "$CONFIG_PATH"
+    ACTIVE_CERT_DIR="${SSL_CERT_DIR:-/opt/weather-parser/certs}"
+    ACTIVE_OUTPUT_DIR="${OUTPUT_DIR:-/var/www/weather}"
+
+    mkdir -p "$ACTIVE_CERT_DIR" "$ACTIVE_OUTPUT_DIR"
+
+    if [ ! -f "$ACTIVE_CERT_DIR/server.crt" ] || [ ! -f "$ACTIVE_CERT_DIR/server.key" ]; then
+        echo "==> Generating initial self-signed TLS certificate in $ACTIVE_CERT_DIR..."
+        if ! openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$ACTIVE_CERT_DIR/server.key" \
+            -out "$ACTIVE_CERT_DIR/server.crt" \
+            -subj "/CN=weather-parser" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null; then
+            openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+                -keyout "$ACTIVE_CERT_DIR/server.key" \
+                -out "$ACTIVE_CERT_DIR/server.crt" \
+                -subj "/CN=weather-parser"
+        fi
+    fi
+    chmod 600 "$ACTIVE_CERT_DIR/server.key"
+    chmod 644 "$ACTIVE_CERT_DIR/server.crt"
+
     if command -v lbu >/dev/null 2>&1; then
+        echo "==> Configuring Alpine LBU Tracking for persistent storage..."
         lbu include "$CONFIG_PATH"
-        echo "Added $CONFIG_PATH to LBU persistence."
+        lbu include "$PERSISTENT_DIR"
+        if [ "$ACTIVE_CERT_DIR" != "$PERSISTENT_DIR/certs" ]; then
+            lbu include "$ACTIVE_CERT_DIR"
+        fi
     fi
+}
 
-    echo "==> Provisioning Workspace Paths and Fetching Source..."
-    mkdir -p "/var/www/weather"
-    
-    # Clone the repository into /etc so LBU tracks the source tree by default
-    rm -rf "$REPO_SRC_DIR"
-    git clone "$GIT_REPO_URL" "$REPO_SRC_DIR"
-
-    # Copy files from the repository root to their operational directories
-    cp "$REPO_SRC_DIR/weather-parser.php" "$BIN_PATH"
-    cp "$REPO_SRC_DIR/weather-parser.init" "$INIT_PATH"
-
-    # Dynamically patch the hardcoded config paths in the source files
-    echo "==> Patching source files for new /opt config path..."
-    sed -i "s|/etc/weather-parser.conf|$CONFIG_PATH|g" "$BIN_PATH"
-    sed -i "s|/etc/weather-parser.conf|$CONFIG_PATH|g" "$INIT_PATH"
-
-    # Apply executable masks
-    chmod +x "$BIN_PATH"
-    chmod +x "$INIT_PATH"
-    
-    lbu add "$BIN_PATH" "$INIT_PATH"
-
+setup_motd() {
     echo "==> Setting up login instructions (MOTD)..."
-    if ! grep -q "Weather Parser Service" /etc/motd 2>/dev/null; then
-        echo "" >> /etc/motd
-        echo "--- Weather Parser Service Commands ---" >> /etc/motd
-        echo "Manage: rc-service weather-parser {start|stop|restart|status}" >> /etc/motd
-        echo "Update: rc-service weather-parser update" >> /etc/motd
-        echo "---------------------------------------" >> /etc/motd
+    if grep -q "Weather Parser Service" /etc/motd 2>/dev/null; then
+        sed -i '/--- Weather Parser Service Commands ---/,/---------------------------------------/d' /etc/motd
     fi
+
+    {
+        echo ""
+        echo "--- Weather Parser Service Commands ---"
+        echo "Manage: rc-service weather-parser {start|stop|restart|status}"
+        echo "Update: rc-service weather-parser update (or setup.sh --update)"
+        echo "Config: $CONFIG_PATH"
+        echo "Certs:  $ACTIVE_CERT_DIR"
+        echo "---------------------------------------"
+    } >> /etc/motd
 
     cat << 'EOF' > /etc/profile.d/weather_motd.sh
 #!/bin/sh
@@ -69,85 +95,185 @@ if ! grep -q "Weather Parser Service" /etc/motd 2>/dev/null; then
     echo ""
     echo "--- Weather Parser Service Commands ---"
     echo "Manage: rc-service weather-parser {start|stop|restart|status}"
-    echo "Update: rc-service weather-parser update"
+    echo "Update: rc-service weather-parser update (or setup.sh --update)"
     echo "---------------------------------------"
 fi
 EOF
     chmod +x /etc/profile.d/weather_motd.sh
+}
 
-    echo "==> Starting Services..."
+ensure_docker_running() {
+    echo "==> Enabling and starting Docker service..."
+    rc-update add docker default 2>/dev/null || true
+    if ! rc-service docker status >/dev/null 2>&1; then
+        rc-service docker start
+    fi
+
+    WAIT_COUNT=0
+    until docker info >/dev/null 2>&1; do
+        WAIT_COUNT=$((WAIT_COUNT + 1))
+        if [ "$WAIT_COUNT" -ge 30 ]; then
+            echo "Error: Docker daemon did not become ready within 30 seconds." >&2
+            exit 1
+        fi
+        sleep 1
+    done
+}
+
+install_service() {
+    echo "==> Verifying System Prerequisites and Installing Dependencies..."
+    apk update
+    apk add docker git openssl ca-certificates terminus-font
+
+    ensure_docker_running
+    ensure_config
+
+    echo "==> Provisioning Repository Source at $REPO_SRC_DIR..."
+    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
+    if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Dockerfile" ]; then
+        if [ "$SCRIPT_DIR" != "$REPO_SRC_DIR" ]; then
+            rm -rf "$REPO_SRC_DIR"
+            mkdir -p "$REPO_SRC_DIR"
+            cp -a "$SCRIPT_DIR"/. "$REPO_SRC_DIR"/
+        fi
+    else
+        rm -rf "$REPO_SRC_DIR"
+        git clone "${GIT_REPO:-$GIT_REPO_URL}" "$REPO_SRC_DIR"
+    fi
+
+    echo "==> Building Docker Image ($IMAGE_NAME)..."
+    docker build -t "$IMAGE_NAME" "$REPO_SRC_DIR"
+
+    echo "==> Registering OpenRC Service ($INIT_PATH)..."
+    cp "$REPO_SRC_DIR/weather-parser.init" "$INIT_PATH"
+    chmod +x "$INIT_PATH"
+
+    if command -v lbu >/dev/null 2>&1; then
+        lbu add "$INIT_PATH"
+    fi
+
+    setup_motd
+
+    echo "==> Starting Weather Parser Docker Service..."
     rc-update add weather-parser default
-    rc-service weather-parser start
+    rc-service weather-parser restart
 
+    . "$CONFIG_PATH"
     echo "------------------------------------------------------"
     echo "Installation Complete!"
-    echo "The weather-parser service has been started and enabled on boot."
+    echo "The weather-parser Docker service has been started and enabled on boot."
     echo ""
-    echo "IMPORTANT: The service is currently running with default NYC coordinates."
-    echo "Please edit the configuration file to match your exact location:"
+    echo "Persistent Configuration: $CONFIG_PATH"
+    echo "Persistent TLS Certs:     ${SSL_CERT_DIR:-/opt/weather-parser/certs}"
+    echo "Generated Output Dir:     ${OUTPUT_DIR:-/var/www/weather}"
+    echo ""
+    echo "To change your location or ports, edit:"
     echo "  nano $CONFIG_PATH"
+    echo "Then run: rc-service weather-parser restart"
     echo ""
-    echo "Run 'rc-service weather-parser restart' after saving changes."
-    echo "If using a diskless Alpine install, remember to run 'lbu commit -d'"
-    echo "Web Interface operational at: http://localhost:8080"
+    echo "If using a diskless Alpine install, remember to run: lbu commit -d"
+    echo "HTTPS Web Interface: https://localhost:${HTTPS_PORT:-8443}"
+    echo "HTTP Redirect Port:  http://localhost:${WEB_PORT:-8080} -> HTTPS"
     echo "------------------------------------------------------"
 }
 
-uninstall_dependencies() {
+update_service() {
+    echo "==> Updating Weather Parser Docker Service..."
+    ensure_docker_running
+    ensure_config
+
+    . "$CONFIG_PATH"
+    REPO_URL="${GIT_REPO:-$GIT_REPO_URL}"
+
+    if [ -d "$REPO_SRC_DIR/.git" ]; then
+        echo "==> Pulling latest updates in $REPO_SRC_DIR..."
+        cd "$REPO_SRC_DIR"
+        git fetch origin
+        git pull origin main || git pull origin master
+    else
+        echo "==> Cloning repository into $REPO_SRC_DIR..."
+        rm -rf "$REPO_SRC_DIR"
+        git clone "$REPO_URL" "$REPO_SRC_DIR"
+    fi
+
+    echo "==> Updating OpenRC Init Script ($INIT_PATH)..."
+    cp "$REPO_SRC_DIR/weather-parser.init" "$INIT_PATH"
+    chmod +x "$INIT_PATH"
+    if command -v lbu >/dev/null 2>&1; then
+        lbu add "$INIT_PATH"
+    fi
+
+    echo "==> Rebuilding Docker Image ($IMAGE_NAME)..."
+    docker build -t "$IMAGE_NAME" "$REPO_SRC_DIR"
+
+    echo "==> Restarting Weather Parser Docker Service..."
+    rc-service weather-parser restart
+
+    echo "------------------------------------------------------"
+    echo "Update Complete!"
+    echo "Persistent config and certificates in /opt were preserved."
+    echo "If using a diskless Alpine install, remember to run: lbu commit -d"
+    echo "------------------------------------------------------"
+}
+
+uninstall_service() {
     echo "==> Initializing System Teardown Protocol..."
-    
+
     if [ -f "$INIT_PATH" ]; then
-        echo "Stopping service runtime threads..."
-        rc-service weather-parser stop 2>/dev/null
-        rc-update del weather-parser default 2>/dev/null
+        echo "Stopping and unregistering OpenRC service..."
+        rc-service weather-parser stop 2>/dev/null || true
+        rc-update del weather-parser default 2>/dev/null || true
         rm -f "$INIT_PATH"
+    fi
+
+    if command -v docker >/dev/null 2>&1; then
+        echo "Removing Docker container and image..."
+        docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+        docker rmi -f "$IMAGE_NAME" 2>/dev/null || true
     fi
 
     if [ -f "$CONFIG_PATH" ]; then
         . "$CONFIG_PATH"
-        if [ -d "$OUTPUT_DIR" ]; then
+        if [ -n "${OUTPUT_DIR:-}" ] && [ -d "$OUTPUT_DIR" ]; then
             echo "Removing generated web assets directory ($OUTPUT_DIR)..."
             rm -rf "$OUTPUT_DIR"
         fi
-        
-        # Remove config from LBU tracking before deleting
-    #    if command -v lbu >/dev/null 2>&1; then
-    #        lbu exclude "$CONFIG_PATH" 2>/dev/null
-    #    fi
-        
-    #    rm -f "$CONFIG_PATH"
     fi
 
-    rm -f "$BIN_PATH"
     rm -rf "$REPO_SRC_DIR"
-    
-    lbu exclude "$BIN_PATH" "$INIT_PATH"
-    
+
+    if command -v lbu >/dev/null 2>&1; then
+        lbu exclude "$INIT_PATH" 2>/dev/null || true
+    fi
+
     echo "==> Cleaning up login instructions (MOTD)..."
     if grep -q "Weather Parser Service" /etc/motd 2>/dev/null; then
         sed -i '/--- Weather Parser Service Commands ---/,/---------------------------------------/d' /etc/motd
     fi
     rm -f /etc/profile.d/weather_motd.sh
-    
+
     echo "------------------------------------------------------"
     echo "Uninstallation Complete!"
-    echo "Assets have been removed but config file remains."
-    echo "If using a diskless Alpine install, remember to run 'lbu commit -d'"
+    echo "Container, image, init script, and web assets have been removed."
+    echo "Persistent config ($CONFIG_PATH) and TLS certs remain intact."
+    echo "If using a diskless Alpine install, remember to run: lbu commit -d"
     echo "------------------------------------------------------"
 }
 
-# Command line argument parsing
 case "$1" in
   --install)
-    install_dependencies
+    install_service
+    ;;
+  --update)
+    update_service
     ;;
   --uninstall)
-    uninstall_dependencies
+    uninstall_service
     ;;
   *)
-    echo "Weather Parser Setup Utility"
-    echo "Usage: $0 {--install|--uninstall}"
-    echo "If running via curl/wget pipe, use: wget -qO- https://raw.githubusercontent.com/gpocali/weather-parser/main/setup.sh | sh -s -- --install"
+    echo "Weather Parser Docker Setup Utility"
+    echo "Usage: $0 {--install|--update|--uninstall}"
+    echo "If running via wget pipe, use: wget -qO- https://raw.githubusercontent.com/gpocali/weather-parser/main/setup.sh | sh -s -- --install"
     exit 1
     ;;
 esac

@@ -1,9 +1,22 @@
 #!/usr/bin/env php
 <?php
 
-$configFile = '/opt/weather-parser.conf';
-if (!file_exists($configFile)) {
-    fwrite(STDERR, "Configuration file not found at $configFile\n");
+$configCandidates = array_filter([
+    getenv('WEATHER_CONFIG') ?: null,
+    '/opt/weather-parser.conf',
+    '/etc/weather-parser.conf',
+]);
+
+$configFile = null;
+foreach ($configCandidates as $candidate) {
+    if (file_exists($candidate)) {
+        $configFile = $candidate;
+        break;
+    }
+}
+
+if ($configFile === null) {
+    fwrite(STDERR, "Configuration file not found in any expected location\n");
     exit(1);
 }
 
@@ -28,11 +41,16 @@ class dwml_parser {
     public function get_url(){
         $context = stream_context_create([
             "http" => [
+                "timeout" => 30,
                 "header" => "User-Agent: Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/50.0.2661.102 Safari/537.36"
             ]
         ]);
         $this->rawXML = @file_get_contents($this->url, false, $context);
-        return !empty($this->rawXML);
+        if (empty($this->rawXML)) {
+            fwrite(STDERR, "Warning: Failed to fetch weather data from {$this->url}\n");
+            return false;
+        }
+        return true;
     }
     
     public function get_forecast(){
@@ -105,7 +123,8 @@ class dwml_parser {
         $output = [];
         foreach($array as $line){
             if (strpos($line, '<icon-link>') !== false) {
-                $output[] = explode('</icon-link>', explode('<icon-link>', $line)[1])[0];
+                $iconUrl = explode('</icon-link>', explode('<icon-link>', $line)[1])[0];
+                $output[] = str_replace('http://', 'https://', $iconUrl);
             }
         }
         return $output;
@@ -214,9 +233,14 @@ while (true) {
         file_put_contents("$outputDir/nvr-display.txt", implode("", $output));
         file_put_contents("$outputDir/index.html", $dwml->display_all($date));
         file_put_contents("$outputDir/lastUpdate", $date);
+        sleep(600);
+    } else {
+        if (!file_exists("$outputDir/index.html")) {
+            fwrite(STDERR, "Initial weather fetch failed; retrying in 15 seconds...\n");
+            sleep(15);
+        } else {
+            sleep(600);
+        }
     }
-    
-    // Sleep for 10 minutes (600 seconds)
-    sleep(600);
 }
 ?>

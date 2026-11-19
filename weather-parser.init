@@ -1,90 +1,131 @@
 #!/sbin/openrc-run
 
-name="Weather Parser and Web Server Service"
-description="Runs local weather extraction and darkhttpd web asset distribution"
+name="Weather Parser Docker Service"
+description="Runs the containerized weather extraction daemon and HTTPS web server"
 
-# Setup dependencies and custom tracking actions
 extra_commands="update"
-description_update="Pulls the latest script modifications from the remote Git repository"
+description_update="Pulls latest repository updates, rebuilds the Docker image, and restarts the container"
 
-# Load parameters from configuration mapping
 CONFIG_FILE="/opt/weather-parser.conf"
 if [ -f "$CONFIG_FILE" ]; then
     . "$CONFIG_FILE"
 fi
 
-PHP_DAEMON="/usr/libexec/weather-parser.php"
-PHP_PIDFILE="/var/run/weather-parser.pid"
-
-DARKHTTPD_BIN="/usr/bin/darkhttpd"
-DARKHTTPD_PIDFILE="/var/run/weather-darkhttpd.pid"
+OUTPUT_DIR="${OUTPUT_DIR:-/var/www/weather}"
+WEB_PORT="${WEB_PORT:-8080}"
+HTTPS_PORT="${HTTPS_PORT:-8443}"
+SSL_CERT_DIR="${SSL_CERT_DIR:-/opt/weather-parser/certs}"
+GIT_REPO="${GIT_REPO:-https://github.com/gpocali/weather-parser.git}"
+REPO_DIR="/etc/weather-parser"
+CONTAINER_NAME="weather-parser"
+IMAGE_NAME="weather-parser:latest"
 
 depend() {
-    need net
-    after firewall
+    need net docker
+    after firewall docker
 }
 
 start() {
     ebegin "Starting $name"
-    
-    # Ensure the target directory for web assets matches specifications
-    mkdir -p "$OUTPUT_DIR"
 
-    # 1. Spin up the Background PHP Engine Loop
-    start-stop-daemon --start --background \
-        --pidfile "$PHP_PIDFILE" --make-pidfile \
-        --exec /bin/sh -- -c "exec php \"$PHP_DAEMON\" >> /var/log/weather-parser.log 2>&1"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        eerror "Configuration file not found at $CONFIG_FILE"
+        eend 1
+        return 1
+    fi
 
-    # 2. Spin up the darkhttpd instance mapped to the dynamic web root
-    start-stop-daemon --start --background \
-        --pidfile "$DARKHTTPD_PIDFILE" --make-pidfile \
-        --exec /bin/sh -- -c "exec \"$DARKHTTPD_BIN\" \"$OUTPUT_DIR\" --port \"$WEB_PORT\" >> /var/log/weather-web.log 2>&1"
-        
+    mkdir -p "$OUTPUT_DIR" "$SSL_CERT_DIR"
+
+    if ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+        if [ -f "$REPO_DIR/Dockerfile" ]; then
+            einfo "Building Docker image $IMAGE_NAME from $REPO_DIR..."
+            if ! docker build -t "$IMAGE_NAME" "$REPO_DIR"; then
+                eerror "Failed to build Docker image $IMAGE_NAME"
+                eend 1
+                return 1
+            fi
+        else
+            eerror "Docker image $IMAGE_NAME not found and $REPO_DIR/Dockerfile is missing"
+            eend 1
+            return 1
+        fi
+    fi
+
+    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+    PORT_ARGS="-p ${HTTPS_PORT}:${HTTPS_PORT}"
+    if [ -n "$WEB_PORT" ] && [ "$WEB_PORT" != "$HTTPS_PORT" ]; then
+        PORT_ARGS="$PORT_ARGS -p ${WEB_PORT}:${WEB_PORT}"
+    fi
+
+    docker run -d \
+        --name "$CONTAINER_NAME" \
+        --restart unless-stopped \
+        $PORT_ARGS \
+        -v "$CONFIG_FILE:/opt/weather-parser.conf:ro" \
+        -v "$SSL_CERT_DIR:/etc/weather-parser/certs" \
+        -v "$OUTPUT_DIR:$OUTPUT_DIR" \
+        "$IMAGE_NAME" >/dev/null
+
     eend $?
 }
 
 stop() {
     ebegin "Stopping $name"
-    start-stop-daemon --stop --pidfile "$PHP_PIDFILE"
-    start-stop-daemon --stop --pidfile "$DARKHTTPD_PIDFILE"
+    docker stop "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
     eend $?
+}
+
+status() {
+    local running
+    running=$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo "false")
+    if [ "$running" = "true" ]; then
+        einfo "$name is running (container: $CONTAINER_NAME, HTTP->$WEB_PORT, HTTPS->$HTTPS_PORT)"
+        return 0
+    else
+        eerror "$name is stopped"
+        return 3
+    fi
 }
 
 update() {
     ebegin "Checking Git repository for software updates"
-    
-    # Define operational paths
-    local repo_dir="/etc/weather-parser"
+
     local init_path="/etc/init.d/weather-parser"
 
-    if [ -z "$GIT_REPO" ] || [ ! -d "$repo_dir/.git" ]; then
+    if [ -z "$GIT_REPO" ] || [ ! -d "$REPO_DIR/.git" ]; then
         eerror "Git operational repository environment is not mapped or verified."
         eend 1
         return 1
     fi
 
-    cd "$repo_dir" || exit 1
-    git fetch origin
+    cd "$REPO_DIR" || { eend 1; return 1; }
+    git fetch origin || { eend 1; return 1; }
     LOCAL=$(git rev-parse @)
-    REMOTE=$(git rev-parse @{u})
+    REMOTE=$(git rev-parse @{u} 2>/dev/null || git rev-parse origin/main 2>/dev/null || git rev-parse origin/master 2>/dev/null)
 
-    if [ "$LOCAL" != "$REMOTE" ]; then
-        einfo "New tracking revisions identified. Syncing branch..."
-        git pull origin main || git pull origin master
-        
-        einfo "Patching and deploying updated scripts..."
-        
-        # 1. Deploy and patch the PHP Execution Daemon
-        cp weather-parser.php "$PHP_DAEMON"
-        sed -i "s|/etc/weather-parser.conf|$CONFIG_FILE|g" "$PHP_DAEMON"
-        chmod +x "$PHP_DAEMON"
-        
-        # 2. Deploy and patch the OpenRC Init Script
+    if { [ -n "$REMOTE" ] && [ "$LOCAL" != "$REMOTE" ]; } || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+        if [ -n "$REMOTE" ] && [ "$LOCAL" != "$REMOTE" ]; then
+            einfo "New tracking revisions identified. Syncing branch..."
+            git pull origin main || git pull origin master || { eend 1; return 1; }
+        fi
+
+        einfo "Updating OpenRC init script..."
         cp weather-parser.init "$init_path"
-        sed -i "s|/etc/weather-parser.conf|$CONFIG_FILE|g" "$init_path"
         chmod +x "$init_path"
-        
-        einfo "Re-cycling daemon threads to hook new source revisions"
+        if command -v lbu >/dev/null 2>&1; then
+            lbu add "$init_path" 2>/dev/null || true
+        fi
+
+        einfo "Rebuilding Docker image $IMAGE_NAME..."
+        if ! docker build -t "$IMAGE_NAME" "$REPO_DIR"; then
+            eerror "Docker image build failed."
+            eend 1
+            return 1
+        fi
+
+        einfo "Restarting service with updated container image..."
         rc-service weather-parser restart
     else
         einfo "Software application is already at current patch release."
