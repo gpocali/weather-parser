@@ -185,7 +185,7 @@ class dwml_parser {
         $output = [];
         foreach($array as $line){
             if (strpos($line, 'period-name="') !== false) {
-                $output[] = explode('"', explode('period-name="', $line)[1])[0];
+                $output[] = $this->decode_xml(explode('"', explode('period-name="', $line)[1])[0]);
             }
         }
         return $output;
@@ -223,7 +223,7 @@ class dwml_parser {
         $output = [];
         foreach($array as $line){
             if (strpos($line, '<weather-conditions weather-summary="') !== false) {
-                $output[] = explode('"/>', explode('<weather-conditions weather-summary="', $line)[1])[0];
+                $output[] = $this->decode_xml(explode('"/>', explode('<weather-conditions weather-summary="', $line)[1])[0]);
             }
         }
         return $output;
@@ -235,7 +235,7 @@ class dwml_parser {
         $output = [];
         foreach($array as $line){
             if (strpos($line, '<icon-link>') !== false) {
-                $iconUrl = explode('</icon-link>', explode('<icon-link>', $line)[1])[0];
+                $iconUrl = $this->decode_xml(explode('</icon-link>', explode('<icon-link>', $line)[1])[0]);
                 $output[] = str_replace('http://', 'https://', $iconUrl);
             }
         }
@@ -248,7 +248,7 @@ class dwml_parser {
         $output = [];
         foreach($array as $line){
             if (strpos($line, '<text>') !== false) {
-                $output[] = explode('</text>', explode('<text>', $line)[1])[0];
+                $output[] = $this->decode_xml(explode('</text>', explode('<text>', $line)[1])[0]);
             }
         }
         return $output;
@@ -328,6 +328,10 @@ class dwml_parser {
             }
         }
         return $matched;
+    }
+
+    private function decode_xml($value){
+        return html_entity_decode(trim((string)$value), ENT_QUOTES | ENT_XML1, 'UTF-8');
     }
 
     private function esc($value){
