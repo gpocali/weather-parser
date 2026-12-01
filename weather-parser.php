@@ -161,11 +161,34 @@ class dwml_parser {
         $locationDesc = $this->array_location()['description'] ?? 'Local';
         
         $header = '<!doctype html>
-<HTML lang="en">
-    <HEAD>
-        <TITLE>Local Weather Forecast - '.$locationDesc.'</TITLE>
+<html lang="en" data-theme="dark">
+    <head>
+        <meta charset="utf-8">
+        <title>Local Weather Forecast - '.$locationDesc.'</title>
         <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="dark light">
         <script>
+            (function() {
+                try {
+                    if (localStorage.getItem("weather-theme") === "light") {
+                        document.documentElement.setAttribute("data-theme", "light");
+                    }
+                } catch (e) {}
+            })();
+            function toggleTheme() {
+                const root = document.documentElement;
+                const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+                root.setAttribute("data-theme", next);
+                try { localStorage.setItem("weather-theme", next); } catch (e) {}
+                updateThemeButton();
+            }
+            function updateThemeButton() {
+                const btn = document.getElementById("theme-toggle");
+                if (!btn) return;
+                const isLight = document.documentElement.getAttribute("data-theme") === "light";
+                btn.textContent = isLight ? "Dark Mode" : "Light Mode";
+                btn.setAttribute("aria-pressed", String(!isLight));
+            }
             function checkLastUpdate() {
                 const xhttp = new XMLHttpRequest();
                 xhttp.onload = function() {
@@ -177,17 +200,111 @@ class dwml_parser {
                 xhttp.send();
             }
             setInterval(checkLastUpdate, 10000);
+            document.addEventListener("DOMContentLoaded", updateThemeButton);
         </script>
         <link rel="stylesheet" href="https://stackpath.bootstrapcdn.com/bootstrap/4.3.1/css/bootstrap.min.css">
-    </HEAD>
-    <BODY><div class="container text-center mt-4">
-        <h2>Local Weather Forecast - '.$locationDesc.'</h2>
+        <style>
+            :root,
+            [data-theme="dark"] {
+                color-scheme: dark;
+                --bg-page: #0f1419;
+                --bg-surface: #181e26;
+                --bg-surface-alt: #1d2530;
+                --text-primary: #e6edf3;
+                --text-muted: #9aa6b2;
+                --border-color: #2b3544;
+                --link-color: #6cb6ff;
+                --link-hover: #96cbff;
+                --btn-bg: #1e2631;
+                --btn-hover: #283342;
+                --icon-filter: brightness(0.92);
+            }
+            [data-theme="light"] {
+                color-scheme: light;
+                --bg-page: #ffffff;
+                --bg-surface: #ffffff;
+                --bg-surface-alt: #f8f9fa;
+                --text-primary: #212529;
+                --text-muted: #5c6670;
+                --border-color: #dee2e6;
+                --link-color: #0056b3;
+                --link-hover: #003d80;
+                --btn-bg: #f1f3f5;
+                --btn-hover: #e2e6ea;
+                --icon-filter: none;
+            }
+            body {
+                background-color: var(--bg-page);
+                color: var(--text-primary);
+            }
+            .page-header {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                position: relative;
+                flex-wrap: wrap;
+                gap: 0.75rem;
+            }
+            .theme-toggle {
+                position: absolute;
+                right: 0;
+                background-color: var(--btn-bg);
+                color: var(--text-primary);
+                border: 1px solid var(--border-color);
+                border-radius: 0.375rem;
+                padding: 0.35rem 0.75rem;
+                font-size: 0.875rem;
+                cursor: pointer;
+            }
+            .theme-toggle:hover {
+                background-color: var(--btn-hover);
+            }
+            @media (max-width: 768px) {
+                .theme-toggle {
+                    position: static;
+                }
+            }
+            .table {
+                background-color: var(--bg-surface);
+                color: var(--text-primary);
+            }
+            .table-bordered,
+            .table-bordered td,
+            .table-bordered th {
+                border-color: var(--border-color);
+            }
+            .table tbody tr:nth-child(even) {
+                background-color: var(--bg-surface-alt);
+            }
+            .table td {
+                vertical-align: middle;
+            }
+            .table img {
+                border-radius: 6px;
+                filter: var(--icon-filter);
+            }
+            a {
+                color: var(--link-color);
+            }
+            a:hover {
+                color: var(--link-hover);
+            }
+            .footer-meta {
+                color: var(--text-muted);
+            }
+        </style>
+    </head>
+    <body><div class="container text-center mt-4 mb-4">
+        <div class="page-header">
+            <h2 class="mb-0">Local Weather Forecast - '.$locationDesc.'</h2>
+            <button id="theme-toggle" type="button" class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle color theme">Light Mode</button>
+        </div>
         <table class="table table-bordered mt-3">';
                 
         $footer = '</table>
-        <p class="mt-3">Generated from <a href="'.$this->url.'" target="_blank">'.explode("/", $this->url)[2].'</a>: '.date("M j, Y H:i:s T").'</p>
-        <p>&copy;'.$copyright.' Gregory Pocali</p>
-    </div></BODY></HTML>';
+        <p class="mt-3 footer-meta">Generated from <a href="'.$this->url.'" target="_blank">'.explode("/", $this->url)[2].'</a>: '.date("M j, Y H:i:s T").'</p>
+        <p class="footer-meta">&copy;'.$copyright.' Gregory Pocali</p>
+    </div></body></html>';
 
         $output = $header;
         foreach($this->array_forecast() as $line){
