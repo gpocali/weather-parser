@@ -4,8 +4,7 @@ set -eu
 # Preserve environment overrides before sourcing the config file
 ENV_SERVER_DOMAIN="${SERVER_DOMAIN:-}"
 ENV_SERVER_IP="${SERVER_IP:-}"
-ENV_SSL_CERT_FILE="${SSL_CERT_FILE:-}"
-ENV_SSL_KEY_FILE="${SSL_KEY_FILE:-}"
+ENV_SSL_PEM_FILE="${SSL_PEM_FILE:-}"
 ENV_SSL_CERT_DAYS="${SSL_CERT_DAYS:-}"
 ENV_SSL_RENEW_DAYS="${SSL_RENEW_DAYS:-}"
 ENV_SSL_FORCE_REFRESH="${SSL_FORCE_REFRESH:-}"
@@ -24,8 +23,7 @@ CERT_DIR="/etc/weather-parser/certs"
 
 SERVER_DOMAIN="${SERVER_DOMAIN:-$ENV_SERVER_DOMAIN}"
 SERVER_IP="${SERVER_IP:-$ENV_SERVER_IP}"
-SSL_CERT_FILE="${SSL_CERT_FILE:-$ENV_SSL_CERT_FILE}"
-SSL_KEY_FILE="${SSL_KEY_FILE:-$ENV_SSL_KEY_FILE}"
+SSL_PEM_FILE="${SSL_PEM_FILE:-$ENV_SSL_PEM_FILE}"
 SSL_CERT_DAYS="${SSL_CERT_DAYS:-${ENV_SSL_CERT_DAYS:-365}}"
 SSL_RENEW_DAYS="${SSL_RENEW_DAYS:-${ENV_SSL_RENEW_DAYS:-30}}"
 SSL_FORCE_REFRESH="${SSL_FORCE_REFRESH:-${ENV_SSL_FORCE_REFRESH:-false}}"
@@ -128,49 +126,33 @@ else
     SERVER_DOMAIN=$(printf '%s' "$SERVER_DOMAIN" | sed 's/\.$//')
 fi
 
-# Resolve certificate and key paths (supporting custom filenames or common PEM names)
-if [ -n "$SSL_CERT_FILE" ] && [ -n "$SSL_KEY_FILE" ]; then
-    CERT_FILE="$SSL_CERT_FILE"
-    KEY_FILE="$SSL_KEY_FILE"
-elif [ -f "${CERT_DIR}/server.crt" ] || [ -f "${CERT_DIR}/server.key" ]; then
-    CERT_FILE="${CERT_DIR}/server.crt"
-    KEY_FILE="${CERT_DIR}/server.key"
-elif [ -f "${CERT_DIR}/fullchain.pem" ] && [ -f "${CERT_DIR}/privkey.pem" ]; then
-    CERT_FILE="${CERT_DIR}/fullchain.pem"
-    KEY_FILE="${CERT_DIR}/privkey.pem"
-elif [ -f "${CERT_DIR}/cert.pem" ] && [ -f "${CERT_DIR}/privkey.pem" ]; then
-    CERT_FILE="${CERT_DIR}/cert.pem"
-    KEY_FILE="${CERT_DIR}/privkey.pem"
-elif [ -f "${CERT_DIR}/cert.pem" ] && [ -f "${CERT_DIR}/key.pem" ]; then
-    CERT_FILE="${CERT_DIR}/cert.pem"
-    KEY_FILE="${CERT_DIR}/key.pem"
+# Resolve combined PEM file path (containing both X.509 certificate/chain and private key)
+if [ -n "$SSL_PEM_FILE" ]; then
+    PEM_FILE="$SSL_PEM_FILE"
 else
-    CERT_FILE="${CERT_DIR}/server.crt"
-    KEY_FILE="${CERT_DIR}/server.key"
+    PEM_FILE="${CERT_DIR}/server.pem"
 fi
 
-# Validate existing X.509 certificate, private key match, validity dates, and domain match
+# Validate existing combined PEM file (X.509 certificate, private key match, validity dates, and domain match)
 inspect_certificate() {
     php -r '
-        $certFile = $argv[1];
-        $keyFile = $argv[2];
-        $expectedDomain = strtolower($argv[3]);
-        $renewDays = (int)$argv[4];
-        $forceRefresh = in_array(strtolower($argv[5]), ["1", "true", "yes"], true);
+        $pemFile = $argv[1];
+        $expectedDomain = strtolower($argv[2]);
+        $renewDays = (int)$argv[3];
+        $forceRefresh = in_array(strtolower($argv[4]), ["1", "true", "yes"], true);
 
-        if (!is_file($certFile) || !is_file($keyFile)) {
+        if (!is_file($pemFile)) {
             echo "ACTION=generate\nREASON=missing\n";
             exit(0);
         }
 
-        $certPem = @file_get_contents($certFile);
-        $keyPem = @file_get_contents($keyFile);
-        if (!$certPem || !$keyPem) {
+        $pemContent = @file_get_contents($pemFile);
+        if (!$pemContent) {
             echo "ACTION=generate\nREASON=unreadable\nBACKUP=1\n";
             exit(0);
         }
 
-        $cert = @openssl_x509_read($certPem);
+        $cert = @openssl_x509_read($pemContent);
         if ($cert === false) {
             echo "ACTION=generate\nREASON=invalid_x509\nBACKUP=1\n";
             exit(0);
@@ -182,7 +164,7 @@ inspect_certificate() {
             exit(0);
         }
 
-        $key = @openssl_pkey_get_private($keyPem);
+        $key = @openssl_pkey_get_private($pemContent);
         if ($key === false) {
             echo "ACTION=generate\nREASON=invalid_key\nBACKUP=1\n";
             exit(0);
@@ -273,7 +255,7 @@ inspect_certificate() {
         }
 
         echo "ACTION=use\nREASON=valid_self_signed_cert\n";
-    ' "$CERT_FILE" "$KEY_FILE" "$SERVER_DOMAIN" "$SSL_RENEW_DAYS" "$SSL_FORCE_REFRESH"
+    ' "$PEM_FILE" "$SERVER_DOMAIN" "$SSL_RENEW_DAYS" "$SSL_FORCE_REFRESH"
 }
 
 generate_self_signed_cert() {
@@ -294,10 +276,11 @@ generate_self_signed_cert() {
         esac
     fi
 
-    _tmp_key="${KEY_FILE}.tmp.$$"
-    _tmp_cert="${CERT_FILE}.tmp.$$"
+    _tmp_key="${PEM_FILE}.key.tmp.$$"
+    _tmp_cert="${PEM_FILE}.crt.tmp.$$"
+    _tmp_pem="${PEM_FILE}.tmp.$$"
 
-    echo "Generating X.509 v3 self-signed TLS certificate for ${SERVER_DOMAIN} (SAN: ${_san}, valid ${SSL_CERT_DAYS} days)..."
+    echo "Generating X.509 v3 self-signed TLS PEM for ${SERVER_DOMAIN} (SAN: ${_san}, valid ${SSL_CERT_DAYS} days)..."
     if ! openssl req -x509 -nodes -days "$SSL_CERT_DAYS" -newkey rsa:2048 \
         -keyout "$_tmp_key" -out "$_tmp_cert" \
         -subj "/CN=${SERVER_DOMAIN}" \
@@ -311,10 +294,10 @@ generate_self_signed_cert() {
             -addext "subjectAltName=${_san}"
     fi
 
-    chmod 600 "$_tmp_key"
-    chmod 644 "$_tmp_cert"
-    mv -f "$_tmp_key" "$KEY_FILE"
-    mv -f "$_tmp_cert" "$CERT_FILE"
+    cat "$_tmp_cert" "$_tmp_key" > "$_tmp_pem"
+    chmod 600 "$_tmp_pem"
+    mv -f "$_tmp_pem" "$PEM_FILE"
+    rm -f "$_tmp_key" "$_tmp_cert"
 }
 
 ACTION=""
@@ -342,7 +325,7 @@ $(inspect_certificate)
 EOF
 
 if [ "$ACTION" = "use" ]; then
-    echo "Applying existing valid X.509 certificate (${CERT_FILE}, valid ${CERT_NOT_BEFORE} to ${CERT_NOT_AFTER})."
+    echo "Applying existing valid X.509 PEM (${PEM_FILE}, valid ${CERT_NOT_BEFORE} to ${CERT_NOT_AFTER})."
     # If DNS could not resolve a domain name and an existing external cert has a specific domain, use it
     if [ "$SERVER_DOMAIN" = "localhost" ] && [ -n "$CERT_CN" ] && [ "$CERT_CN" != "localhost" ]; then
         case "$CERT_CN" in
@@ -353,17 +336,15 @@ if [ "$ACTION" = "use" ]; then
         echo "Warning: Existing certificate (${CERT_CN}) does not match resolved server domain (${SERVER_DOMAIN})." >&2
     fi
 else
-    echo "Refreshing TLS certificate (reason: ${REASON})..."
+    echo "Refreshing TLS PEM (reason: ${REASON})..."
     if [ "$BACKUP" = "1" ]; then
         _ts=$(date +%Y%m%d%H%M%S)
-        [ -f "$CERT_FILE" ] && cp -f "$CERT_FILE" "${CERT_FILE}.${REASON}.${_ts}.bak" 2>/dev/null || true
-        [ -f "$KEY_FILE" ] && cp -f "$KEY_FILE" "${KEY_FILE}.${REASON}.${_ts}.bak" 2>/dev/null || true
+        [ -f "$PEM_FILE" ] && cp -f "$PEM_FILE" "${PEM_FILE}.${REASON}.${_ts}.bak" 2>/dev/null || true
     fi
     generate_self_signed_cert
 fi
 
-chmod 600 "$KEY_FILE" 2>/dev/null || true
-chmod 644 "$CERT_FILE" 2>/dev/null || true
+chmod 600 "$PEM_FILE" 2>/dev/null || true
 
 echo "Configuring Nginx for server domain: ${SERVER_DOMAIN}"
 
@@ -411,8 +392,8 @@ fi
     fi
     echo "    server_name ${SERVER_DOMAIN};"
     echo ""
-    echo "    ssl_certificate ${CERT_FILE};"
-    echo "    ssl_certificate_key ${KEY_FILE};"
+    echo "    ssl_certificate ${PEM_FILE};"
+    echo "    ssl_certificate_key ${PEM_FILE};"
     echo "    ssl_protocols TLSv1.2 TLSv1.3;"
     echo "    ssl_ciphers HIGH:!aNULL:!MD5;"
     echo ""

@@ -9,7 +9,7 @@ This tool is highly optimized for NAS environments and Alpine Linux hosts, provi
 * **Dockerized Runtime:** Packages PHP, Nginx, and OpenSSL inside an Alpine-based container (`weather-parser:latest`) for consistent operation across hosts and upgrades.
 * **HTTPS with Automatic Redirect:** Serves the dashboard and text output over HTTPS via Nginx and automatically redirects HTTP requests (and plain HTTP requests sent to the HTTPS port) to HTTPS.
 * **Persistent Storage Outside the Container:** Configuration (`/opt/weather-parser.conf`) and TLS certificates (`/opt/weather-parser/certs`) live on the host so settings and certificates survive reboots, container recreations, and image rebuilds.
-* **Auto-Refreshed X.509 or Custom TLS Certificates:** On every container start, validates any existing X.509 certificate and private key (format, key match, validity dates, and domain match). Valid CA-signed/custom certificates are applied directly; missing, invalid, expired, expiring-soon, or mismatched self-signed certificates are automatically refreshed for the server's DNS domain name.
+* **Auto-Refreshed X.509 or Custom TLS PEM:** On every container start, validates any existing combined PEM file (X.509 certificate and private key: format, key match, validity dates, and domain match). Valid CA-signed/custom PEM certificates are applied directly; missing, invalid, expired, expiring-soon, or mismatched self-signed certificates are automatically refreshed for the server's DNS domain name.
 * **Server DNS Domain Matching:** Automatically resolves the host's DNS domain name (via reverse DNS PTR lookup, FQDN, or `/etc/resolv.conf` search domain) and configures both the TLS certificate (`CN` and `SAN`) and Nginx (`server_name` and HTTPS redirects) to match it.
 * **Native OpenRC Integration:** Managed via Alpine's `rc-service weather-parser` init script with automatic `docker` dependency ordering and Alpine `lbu` tracking support.
 * **Multi-Format Output:** Generates a Bootstrap-styled web page (`index.html`), live refresh timestamp (`lastUpdate`), and plain-text output (`nvr-display.txt`).
@@ -91,12 +91,14 @@ You can view the dashboard at `https://<YOUR_HOST_IP>:8443` (or `http://<YOUR_HO
 
 On every container startup, `docker-entrypoint.sh` resolves the server's DNS domain name (or uses `SERVER_DOMAIN` if set in `/opt/weather-parser.conf`), configures Nginx `server_name` and HTTP-to-HTTPS redirects for that domain, and validates the certificate in `SSL_CERT_DIR` (`/opt/weather-parser/certs`):
 
-* **Existing CA-signed / custom certificates:** Supported as `server.crt` + `server.key`, `fullchain.pem` + `privkey.pem`, `cert.pem` + `privkey.pem`, or `cert.pem` + `key.pem` (or custom paths via `SSL_CERT_FILE` / `SSL_KEY_FILE`). If valid X.509 with valid dates and a matching private key, the existing certificate is applied directly to the HTTPS connection.
-* **Auto-generated self-signed certificates:** If no valid certificate is present—or if an existing self-signed certificate is expired, not yet valid, expiring within 30 days (`SSL_RENEW_DAYS`), missing a SAN, or does not match the resolved server DNS domain—a fresh X.509 v3 certificate (valid for 365 days by default, `SSL_CERT_DAYS`) is generated automatically with the server's DNS domain in `CN` and `subjectAltName`.
+* **Existing CA-signed / custom PEM certificates:** Place a single combined PEM file containing both the X.509 certificate (or full chain) and its private key at `/opt/weather-parser/certs/server.pem` (or set a custom container path via `SSL_PEM_FILE`). If valid X.509 with valid dates and a matching private key, the existing PEM is applied directly to the HTTPS connection.
+* **Auto-generated self-signed PEM:** If no valid PEM is present—or if an existing self-signed certificate is expired, not yet valid, expiring within 30 days (`SSL_RENEW_DAYS`), missing a SAN, or does not match the resolved server DNS domain—a fresh X.509 v3 certificate and private key (valid for 365 days by default, `SSL_CERT_DAYS`) are generated automatically and saved into `server.pem` with the server's DNS domain in `CN` and `subjectAltName`.
 
-To use your own certificate (for example, from an internal CA or Let's Encrypt), place `server.crt` and `server.key` (or `fullchain.pem` and `privkey.pem`) in `/opt/weather-parser/certs/` and restart the service:
+To use your own certificate (for example, from an internal CA or Let's Encrypt), combine your certificate chain and private key into `/opt/weather-parser/certs/server.pem` (with `chmod 600`) and restart the service:
 
 ```bash
+cat fullchain.pem privkey.pem > /opt/weather-parser/certs/server.pem
+chmod 600 /opt/weather-parser/certs/server.pem
 rc-service weather-parser restart
 ```
 

@@ -114,44 +114,47 @@ EOF
 
     mkdir -p "$ACTIVE_CERT_DIR" "$ACTIVE_OUTPUT_DIR"
 
-    if [ ! -f "$ACTIVE_CERT_DIR/server.crt" ] || [ ! -f "$ACTIVE_CERT_DIR/server.key" ]; then
-        if [ ! -f "$ACTIVE_CERT_DIR/fullchain.pem" ] || [ ! -f "$ACTIVE_CERT_DIR/privkey.pem" ]; then
-            RESOLVED_DOMAIN="${SERVER_DOMAIN:-$(detect_server_domain)}"
-            RESOLVED_IP="$(detect_host_ip)"
-            SAN_ENTRIES="DNS:${RESOLVED_DOMAIN}"
-            SHORT_DOMAIN="${RESOLVED_DOMAIN%%.*}"
-            if [ -n "$SHORT_DOMAIN" ] && [ "$SHORT_DOMAIN" != "$RESOLVED_DOMAIN" ]; then
-                SAN_ENTRIES="${SAN_ENTRIES},DNS:${SHORT_DOMAIN}"
-            fi
-            if [ "$RESOLVED_DOMAIN" != "localhost" ]; then
-                SAN_ENTRIES="${SAN_ENTRIES},DNS:localhost"
-            fi
-            SAN_ENTRIES="${SAN_ENTRIES},IP:127.0.0.1"
-            if [ -n "$RESOLVED_IP" ] && [ "$RESOLVED_IP" != "127.0.0.1" ]; then
-                case "$RESOLVED_IP" in
-                    *.*.*.*|*:*)
-                        SAN_ENTRIES="${SAN_ENTRIES},IP:${RESOLVED_IP}"
-                        ;;
-                esac
-            fi
-            echo "==> Generating initial X.509 self-signed TLS certificate for ${RESOLVED_DOMAIN} in $ACTIVE_CERT_DIR..."
-            if ! openssl req -x509 -nodes -days "${SSL_CERT_DAYS:-365}" -newkey rsa:2048 \
-                -keyout "$ACTIVE_CERT_DIR/server.key" \
-                -out "$ACTIVE_CERT_DIR/server.crt" \
-                -subj "/CN=${RESOLVED_DOMAIN}" \
-                -addext "basicConstraints=critical,CA:FALSE" \
-                -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
-                -addext "extendedKeyUsage=serverAuth" \
-                -addext "subjectAltName=${SAN_ENTRIES}" 2>/dev/null; then
-                openssl req -x509 -nodes -days "${SSL_CERT_DAYS:-365}" -newkey rsa:2048 \
-                    -keyout "$ACTIVE_CERT_DIR/server.key" \
-                    -out "$ACTIVE_CERT_DIR/server.crt" \
-                    -subj "/CN=${RESOLVED_DOMAIN}" \
-                    -addext "subjectAltName=${SAN_ENTRIES}"
-            fi
-            chmod 600 "$ACTIVE_CERT_DIR/server.key"
-            chmod 644 "$ACTIVE_CERT_DIR/server.crt"
+    if [ ! -f "$ACTIVE_CERT_DIR/server.pem" ]; then
+        RESOLVED_DOMAIN="${SERVER_DOMAIN:-$(detect_server_domain)}"
+        RESOLVED_IP="$(detect_host_ip)"
+        SAN_ENTRIES="DNS:${RESOLVED_DOMAIN}"
+        SHORT_DOMAIN="${RESOLVED_DOMAIN%%.*}"
+        if [ -n "$SHORT_DOMAIN" ] && [ "$SHORT_DOMAIN" != "$RESOLVED_DOMAIN" ]; then
+            SAN_ENTRIES="${SAN_ENTRIES},DNS:${SHORT_DOMAIN}"
         fi
+        if [ "$RESOLVED_DOMAIN" != "localhost" ]; then
+            SAN_ENTRIES="${SAN_ENTRIES},DNS:localhost"
+        fi
+        SAN_ENTRIES="${SAN_ENTRIES},IP:127.0.0.1"
+        if [ -n "$RESOLVED_IP" ] && [ "$RESOLVED_IP" != "127.0.0.1" ]; then
+            case "$RESOLVED_IP" in
+                *.*.*.*|*:*)
+                    SAN_ENTRIES="${SAN_ENTRIES},IP:${RESOLVED_IP}"
+                    ;;
+            esac
+        fi
+        TMP_KEY="$ACTIVE_CERT_DIR/.server.key.tmp.$$"
+        TMP_CERT="$ACTIVE_CERT_DIR/.server.crt.tmp.$$"
+        TMP_PEM="$ACTIVE_CERT_DIR/.server.pem.tmp.$$"
+        echo "==> Generating initial X.509 self-signed TLS PEM for ${RESOLVED_DOMAIN} in $ACTIVE_CERT_DIR..."
+        if ! openssl req -x509 -nodes -days "${SSL_CERT_DAYS:-365}" -newkey rsa:2048 \
+            -keyout "$TMP_KEY" \
+            -out "$TMP_CERT" \
+            -subj "/CN=${RESOLVED_DOMAIN}" \
+            -addext "basicConstraints=critical,CA:FALSE" \
+            -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+            -addext "extendedKeyUsage=serverAuth" \
+            -addext "subjectAltName=${SAN_ENTRIES}" 2>/dev/null; then
+            openssl req -x509 -nodes -days "${SSL_CERT_DAYS:-365}" -newkey rsa:2048 \
+                -keyout "$TMP_KEY" \
+                -out "$TMP_CERT" \
+                -subj "/CN=${RESOLVED_DOMAIN}" \
+                -addext "subjectAltName=${SAN_ENTRIES}"
+        fi
+        cat "$TMP_CERT" "$TMP_KEY" > "$TMP_PEM"
+        chmod 600 "$TMP_PEM"
+        mv -f "$TMP_PEM" "$ACTIVE_CERT_DIR/server.pem"
+        rm -f "$TMP_KEY" "$TMP_CERT"
     fi
 
     if command -v lbu >/dev/null 2>&1; then
