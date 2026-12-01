@@ -13,6 +13,73 @@ CONTAINER_NAME="weather-parser"
 # Remote Tracking Git Repository
 GIT_REPO_URL="https://github.com/gpocali/weather-parser.git"
 
+is_valid_fqdn() {
+    case "$1" in
+        ""|localhost|localhost.localdomain|*.localhost|*[!A-Za-z0-9.-]*)
+            return 1
+            ;;
+        *.*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+detect_host_ip() {
+    _ip=""
+    if command -v ip >/dev/null 2>&1; then
+        _ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
+    fi
+    if [ -z "$_ip" ]; then
+        _ip=$(hostname -i 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i !~ /^127\./ && $i != "::1") {print $i; exit}}')
+    fi
+    printf '%s' "$_ip"
+}
+
+detect_server_domain() {
+    _candidate=""
+    _host_ip="$(detect_host_ip)"
+
+    if [ -n "$_host_ip" ]; then
+        if command -v getent >/dev/null 2>&1; then
+            _candidate=$(getent hosts "$_host_ip" 2>/dev/null | awk '{for(i=2;i<=NF;i++) if($i ~ /\./) {print $i; exit}}' | sed 's/\.$//')
+        fi
+        if ! is_valid_fqdn "$_candidate" && command -v nslookup >/dev/null 2>&1; then
+            _candidate=$(nslookup "$_host_ip" 2>/dev/null | awk -F'name = ' 'NF>1 {print $2; exit}' | awk '{print $1}' | sed 's/\.$//')
+        fi
+        if is_valid_fqdn "$_candidate"; then
+            printf '%s' "$_candidate"
+            return 0
+        fi
+    fi
+
+    _candidate=$(hostname -f 2>/dev/null | sed 's/\.$//' || true)
+    if is_valid_fqdn "$_candidate"; then
+        printf '%s' "$_candidate"
+        return 0
+    fi
+
+    _short_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+    if [ -n "$_short_host" ] && [ "$_short_host" != "localhost" ]; then
+        if [ -f /etc/resolv.conf ]; then
+            _dns_suffix=$(awk '/^(domain|search)[ \t]+/ {print $2; exit}' /etc/resolv.conf 2>/dev/null | sed 's/\.$//')
+            if [ -n "$_dns_suffix" ]; then
+                _candidate="${_short_host}.${_dns_suffix}"
+                if is_valid_fqdn "$_candidate"; then
+                    printf '%s' "$_candidate"
+                    return 0
+                fi
+            fi
+        fi
+        printf '%s' "$_short_host"
+        return 0
+    fi
+
+    printf '%s' "localhost"
+}
+
 ensure_config() {
     if [ ! -f "$CONFIG_PATH" ]; then
         echo "==> Generating Default Persistent Configuration ($CONFIG_PATH)..."
@@ -48,20 +115,44 @@ EOF
     mkdir -p "$ACTIVE_CERT_DIR" "$ACTIVE_OUTPUT_DIR"
 
     if [ ! -f "$ACTIVE_CERT_DIR/server.crt" ] || [ ! -f "$ACTIVE_CERT_DIR/server.key" ]; then
-        echo "==> Generating initial self-signed TLS certificate in $ACTIVE_CERT_DIR..."
-        if ! openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-            -keyout "$ACTIVE_CERT_DIR/server.key" \
-            -out "$ACTIVE_CERT_DIR/server.crt" \
-            -subj "/CN=weather-parser" \
-            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null; then
-            openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+        if [ ! -f "$ACTIVE_CERT_DIR/fullchain.pem" ] || [ ! -f "$ACTIVE_CERT_DIR/privkey.pem" ]; then
+            RESOLVED_DOMAIN="${SERVER_DOMAIN:-$(detect_server_domain)}"
+            RESOLVED_IP="$(detect_host_ip)"
+            SAN_ENTRIES="DNS:${RESOLVED_DOMAIN}"
+            SHORT_DOMAIN="${RESOLVED_DOMAIN%%.*}"
+            if [ -n "$SHORT_DOMAIN" ] && [ "$SHORT_DOMAIN" != "$RESOLVED_DOMAIN" ]; then
+                SAN_ENTRIES="${SAN_ENTRIES},DNS:${SHORT_DOMAIN}"
+            fi
+            if [ "$RESOLVED_DOMAIN" != "localhost" ]; then
+                SAN_ENTRIES="${SAN_ENTRIES},DNS:localhost"
+            fi
+            SAN_ENTRIES="${SAN_ENTRIES},IP:127.0.0.1"
+            if [ -n "$RESOLVED_IP" ] && [ "$RESOLVED_IP" != "127.0.0.1" ]; then
+                case "$RESOLVED_IP" in
+                    *.*.*.*|*:*)
+                        SAN_ENTRIES="${SAN_ENTRIES},IP:${RESOLVED_IP}"
+                        ;;
+                esac
+            fi
+            echo "==> Generating initial X.509 self-signed TLS certificate for ${RESOLVED_DOMAIN} in $ACTIVE_CERT_DIR..."
+            if ! openssl req -x509 -nodes -days "${SSL_CERT_DAYS:-365}" -newkey rsa:2048 \
                 -keyout "$ACTIVE_CERT_DIR/server.key" \
                 -out "$ACTIVE_CERT_DIR/server.crt" \
-                -subj "/CN=weather-parser"
+                -subj "/CN=${RESOLVED_DOMAIN}" \
+                -addext "basicConstraints=critical,CA:FALSE" \
+                -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+                -addext "extendedKeyUsage=serverAuth" \
+                -addext "subjectAltName=${SAN_ENTRIES}" 2>/dev/null; then
+                openssl req -x509 -nodes -days "${SSL_CERT_DAYS:-365}" -newkey rsa:2048 \
+                    -keyout "$ACTIVE_CERT_DIR/server.key" \
+                    -out "$ACTIVE_CERT_DIR/server.crt" \
+                    -subj "/CN=${RESOLVED_DOMAIN}" \
+                    -addext "subjectAltName=${SAN_ENTRIES}"
+            fi
+            chmod 600 "$ACTIVE_CERT_DIR/server.key"
+            chmod 644 "$ACTIVE_CERT_DIR/server.crt"
         fi
     fi
-    chmod 600 "$ACTIVE_CERT_DIR/server.key"
-    chmod 644 "$ACTIVE_CERT_DIR/server.crt"
 
     if command -v lbu >/dev/null 2>&1; then
         echo "==> Configuring Alpine LBU Tracking for persistent storage..."
@@ -159,6 +250,7 @@ install_service() {
     rc-service weather-parser restart
 
     . "$CONFIG_PATH"
+    DISPLAY_DOMAIN="${SERVER_DOMAIN:-$(detect_server_domain)}"
     echo "------------------------------------------------------"
     echo "Installation Complete!"
     echo "The weather-parser Docker service has been started and enabled on boot."
@@ -166,14 +258,15 @@ install_service() {
     echo "Persistent Configuration: $CONFIG_PATH"
     echo "Persistent TLS Certs:     ${SSL_CERT_DIR:-/opt/weather-parser/certs}"
     echo "Generated Output Dir:     ${OUTPUT_DIR:-/var/www/weather}"
+    echo "Server Domain (DNS):      ${DISPLAY_DOMAIN}"
     echo ""
     echo "To change your location or ports, edit:"
     echo "  nano $CONFIG_PATH"
     echo "Then run: rc-service weather-parser restart"
     echo ""
     echo "If using a diskless Alpine install, remember to run: lbu commit -d"
-    echo "HTTPS Web Interface: https://localhost:${HTTPS_PORT:-8443}"
-    echo "HTTP Redirect Port:  http://localhost:${WEB_PORT:-8080} -> HTTPS"
+    echo "HTTPS Web Interface: https://${DISPLAY_DOMAIN}:${HTTPS_PORT:-8443}"
+    echo "HTTP Redirect Port:  http://${DISPLAY_DOMAIN}:${WEB_PORT:-8080} -> HTTPS"
     echo "------------------------------------------------------"
 }
 

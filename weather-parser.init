@@ -25,6 +25,76 @@ depend() {
     after firewall docker
 }
 
+is_valid_fqdn() {
+    case "$1" in
+        ""|localhost|localhost.localdomain|*.localhost|*[!A-Za-z0-9.-]*)
+            return 1
+            ;;
+        *.*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+detect_host_ip() {
+    local ip=""
+    if command -v ip >/dev/null 2>&1; then
+        ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
+    fi
+    if [ -z "$ip" ]; then
+        ip=$(hostname -i 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i !~ /^127\./ && $i != "::1") {print $i; exit}}')
+    fi
+    printf '%s' "$ip"
+}
+
+detect_server_domain() {
+    local candidate="" host_ip="" short_host="" dns_suffix=""
+
+    # 1. Reverse DNS (PTR) lookup of the server's primary IP
+    host_ip=$(detect_host_ip)
+    if [ -n "$host_ip" ]; then
+        if command -v getent >/dev/null 2>&1; then
+            candidate=$(getent hosts "$host_ip" 2>/dev/null | awk '{for(i=2;i<=NF;i++) if($i ~ /\./) {print $i; exit}}' | sed 's/\.$//')
+        fi
+        if ! is_valid_fqdn "$candidate" && command -v nslookup >/dev/null 2>&1; then
+            candidate=$(nslookup "$host_ip" 2>/dev/null | awk -F'name = ' 'NF>1 {print $2; exit}' | awk '{print $1}' | sed 's/\.$//')
+        fi
+        if is_valid_fqdn "$candidate"; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    fi
+
+    # 2. System FQDN via hostname -f
+    candidate=$(hostname -f 2>/dev/null | sed 's/\.$//' || true)
+    if is_valid_fqdn "$candidate"; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+
+    # 3. Short hostname combined with DNS domain/search suffix from /etc/resolv.conf
+    short_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+    if [ -n "$short_host" ] && [ "$short_host" != "localhost" ]; then
+        if [ -f /etc/resolv.conf ]; then
+            dns_suffix=$(awk '/^(domain|search)[ \t]+/ {print $2; exit}' /etc/resolv.conf 2>/dev/null | sed 's/\.$//')
+            if [ -n "$dns_suffix" ]; then
+                candidate="${short_host}.${dns_suffix}"
+                if is_valid_fqdn "$candidate"; then
+                    printf '%s' "$candidate"
+                    return 0
+                fi
+            fi
+        fi
+        printf '%s' "$short_host"
+        return 0
+    fi
+
+    printf '%s' "localhost"
+}
+
 start() {
     ebegin "Starting $name"
 
@@ -53,6 +123,10 @@ start() {
 
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
+    local resolved_domain resolved_ip
+    resolved_domain="${SERVER_DOMAIN:-$(detect_server_domain)}"
+    resolved_ip="$(detect_host_ip)"
+
     PORT_ARGS="-p ${HTTPS_PORT}:${HTTPS_PORT}"
     if [ -n "$WEB_PORT" ] && [ "$WEB_PORT" != "$HTTPS_PORT" ]; then
         PORT_ARGS="$PORT_ARGS -p ${WEB_PORT}:${WEB_PORT}"
@@ -60,8 +134,11 @@ start() {
 
     docker run -d \
         --name "$CONTAINER_NAME" \
+        --hostname "$resolved_domain" \
         --restart unless-stopped \
         $PORT_ARGS \
+        -e "SERVER_DOMAIN=${resolved_domain}" \
+        -e "SERVER_IP=${resolved_ip}" \
         -v "$CONFIG_FILE:/opt/weather-parser.conf:ro" \
         -v "$SSL_CERT_DIR:/etc/weather-parser/certs" \
         -v "$OUTPUT_DIR:$OUTPUT_DIR" \
