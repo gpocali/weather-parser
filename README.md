@@ -13,6 +13,7 @@ This tool is highly optimized for NAS environments and Alpine Linux hosts, provi
 * **Server DNS Domain Matching:** Automatically resolves the host's DNS domain name (via reverse DNS PTR lookup, FQDN, or `/etc/resolv.conf` search domain) and configures both the TLS certificate (`CN` and `SAN`) and Nginx (`server_name` and HTTPS redirects) to match it.
 * **Native OpenRC Integration:** Managed via Alpine's `rc-service weather-parser` init script with automatic `docker` dependency ordering and Alpine `lbu` tracking support.
 * **Multi-Format Output:** Generates a Bootstrap-styled web page (`index.html`), live refresh timestamp (`lastUpdate`), and plain-text output (`nvr-display.txt`).
+* **Current-Day Air Quality Index (AQI):** Displays today's US EPA AQI with official 6-tier AirNow color coding (Good through Hazardous), health guidance, primary pollutant, and a visual scale bar. Uses the official AirNow API when `AIRNOW_API_KEY` is configured, and automatically falls back to the keyless Open-Meteo US EPA AQI API out of the box.
 
 ## 📋 Prerequisites
 
@@ -78,6 +79,7 @@ GIT_REPO="https://github.com/gpocali/weather-parser.git"
 * `HTTPS_PORT`: HTTPS port served by Nginx inside the container.
 * `SSL_CERT_DIR`: Host directory mounted to `/etc/weather-parser/certs` inside the container.
 * `OUTPUT_DIR`: Host directory mounted into the container for generated `index.html`, `nvr-display.txt`, and `lastUpdate`.
+* `AIRNOW_API_KEY` *(optional)*: Free API key from [AirNow API](https://docs.airnowapi.org/) to fetch current-day AQI directly from EPA AirNow observations. If omitted, the service automatically fetches US EPA AQI from Open-Meteo with no API key required.
 
 After modifying `/opt/weather-parser.conf`, restart the service to apply changes:
 

@@ -25,6 +25,7 @@ date_default_timezone_set($config['TIMEZONE'] ?? 'US/Eastern');
 
 $lat = $config['LATITUDE'] ?? '40.7128';
 $lon = $config['LONGITUDE'] ?? '-74.0060';
+$airnowApiKey = trim((string)(getenv('AIRNOW_API_KEY') ?: ($config['AIRNOW_API_KEY'] ?? '')));
 $outputDir = rtrim($config['OUTPUT_DIR'] ?? '/var/www/weather', '/');
 $url = "https://forecast.weather.gov/MapClick.php?lat={$lat}&lon={$lon}&unit=0&lg=english&FcstType=dwml";
 
@@ -32,17 +33,20 @@ class dwml_parser {
     private $url;
     private $lat;
     private $lon;
+    private $airnowApiKey;
     private $rawXML;
     private $nwsMeta = null;
     private $hourlyPeriods = [];
+    private $airQuality = null;
 
     private function object2array($object) { return @json_decode(@json_encode($object),1); }
     
-    public function __construct($url, $lat = '40.7128', $lon = '-74.0060', $cachedMeta = null){
+    public function __construct($url, $lat = '40.7128', $lon = '-74.0060', $cachedMeta = null, $airnowApiKey = ''){
         $this->url = $url;
         $this->lat = (string)$lat;
         $this->lon = (string)$lon;
         $this->nwsMeta = $cachedMeta;
+        $this->airnowApiKey = trim((string)$airnowApiKey);
     }
 
     private function fetch_json($url){
@@ -84,6 +88,172 @@ class dwml_parser {
 
     public function get_nws_meta(){
         return $this->nwsMeta;
+    }
+
+    private function classify_aqi($aqi){
+        $val = max(0, (int)round((float)$aqi));
+        if ($val <= 50) {
+            $meta = [
+                'slug' => 'good',
+                'category' => 'Good',
+                'color' => '#00e400',
+                'textColor' => '#0b2e0b',
+                'advice' => 'Air quality is satisfactory, and air pollution poses little or no risk.',
+                'scalePercent' => ($val / 50) * (100 / 6),
+            ];
+        } elseif ($val <= 100) {
+            $meta = [
+                'slug' => 'moderate',
+                'category' => 'Moderate',
+                'color' => '#ffff00',
+                'textColor' => '#332b00',
+                'advice' => 'Air quality is acceptable; some pollutants may be a concern for unusually sensitive people.',
+                'scalePercent' => (1 + (($val - 50) / 50)) * (100 / 6),
+            ];
+        } elseif ($val <= 150) {
+            $meta = [
+                'slug' => 'usg',
+                'category' => 'Unhealthy for Sensitive Groups',
+                'color' => '#ff7e00',
+                'textColor' => '#2e1500',
+                'advice' => 'Members of sensitive groups may experience health effects; the general public is less likely to be affected.',
+                'scalePercent' => (2 + (($val - 100) / 50)) * (100 / 6),
+            ];
+        } elseif ($val <= 200) {
+            $meta = [
+                'slug' => 'unhealthy',
+                'category' => 'Unhealthy',
+                'color' => '#ff0000',
+                'textColor' => '#ffffff',
+                'advice' => 'Some members of the general public may experience health effects; sensitive groups may experience more serious effects.',
+                'scalePercent' => (3 + (($val - 150) / 50)) * (100 / 6),
+            ];
+        } elseif ($val <= 300) {
+            $meta = [
+                'slug' => 'very-unhealthy',
+                'category' => 'Very Unhealthy',
+                'color' => '#8f3f97',
+                'textColor' => '#ffffff',
+                'advice' => 'Health alert: the risk of health effects is increased for everyone.',
+                'scalePercent' => (4 + (($val - 200) / 100)) * (100 / 6),
+            ];
+        } else {
+            $meta = [
+                'slug' => 'hazardous',
+                'category' => 'Hazardous',
+                'color' => '#7e0023',
+                'textColor' => '#ffffff',
+                'advice' => 'Health warning of emergency conditions: everyone is more likely to be affected.',
+                'scalePercent' => (5 + (min(200, $val - 300) / 200)) * (100 / 6),
+            ];
+        }
+        $meta['aqi'] = $val;
+        $meta['scalePercent'] = round(max(2, min(98, $meta['scalePercent'])), 1);
+        return $meta;
+    }
+
+    public function fetch_air_quality(){
+        $this->airQuality = null;
+
+        // 1. Primary source: Official EPA AirNow API when AIRNOW_API_KEY is configured
+        if ($this->airnowApiKey !== '') {
+            $airnowUrl = "https://www.airnowapi.org/aq/observation/latLong/current/"
+                . "?format=application/json"
+                . "&latitude=" . rawurlencode($this->lat)
+                . "&longitude=" . rawurlencode($this->lon)
+                . "&distance=25"
+                . "&API_KEY=" . rawurlencode($this->airnowApiKey);
+            $obsList = $this->fetch_json($airnowUrl);
+            if (is_array($obsList) && !empty($obsList)) {
+                $best = null;
+                foreach ($obsList as $obs) {
+                    if (!is_array($obs) || !isset($obs['AQI']) || !is_numeric($obs['AQI'])) {
+                        continue;
+                    }
+                    $aqiVal = (int)$obs['AQI'];
+                    if ($aqiVal < 0) {
+                        continue;
+                    }
+                    if ($best === null || $aqiVal > (int)$best['AQI']) {
+                        $best = $obs;
+                    }
+                }
+                if ($best !== null) {
+                    $meta = $this->classify_aqi($best['AQI']);
+                    $dateObs = trim((string)($best['DateObserved'] ?? ''));
+                    $hourObs = isset($best['HourObserved']) && is_numeric($best['HourObserved']) ? (int)$best['HourObserved'] : null;
+                    $tzObs = trim((string)($best['LocalTimeZone'] ?? ''));
+                    $observedAt = '';
+                    if ($dateObs !== '' && $hourObs !== null) {
+                        $ts = strtotime($dateObs . ' ' . sprintf('%02d:00:00', $hourObs));
+                        $observedAt = ($ts !== false)
+                            ? date('M j, g A', $ts) . ($tzObs !== '' ? ' ' . $tzObs : '')
+                            : trim($dateObs . ' ' . $hourObs . ':00 ' . $tzObs);
+                    } elseif ($dateObs !== '') {
+                        $observedAt = $dateObs;
+                    }
+                    $area = trim((string)($best['ReportingArea'] ?? ''));
+                    $state = trim((string)($best['StateCode'] ?? ''));
+                    $reportingArea = $area !== '' ? ($state !== '' ? "{$area}, {$state}" : $area) : '';
+
+                    $this->airQuality = array_merge($meta, [
+                        'pollutant' => trim((string)($best['ParameterName'] ?? '')),
+                        'reportingArea' => $reportingArea,
+                        'observedAt' => $observedAt,
+                        'source' => 'AirNow',
+                        'sourceUrl' => 'https://www.airnow.gov/',
+                    ]);
+                    return;
+                }
+            }
+        }
+
+        // 2. Keyless fallback: Open-Meteo Air Quality API (US EPA AQI scale)
+        $openMeteoUrl = "https://air-quality-api.open-meteo.com/v1/air-quality"
+            . "?latitude=" . rawurlencode($this->lat)
+            . "&longitude=" . rawurlencode($this->lon)
+            . "&current=us_aqi,us_aqi_pm2_5,us_aqi_pm10,us_aqi_ozone,us_aqi_nitrogen_dioxide,us_aqi_sulphur_dioxide,us_aqi_carbon_monoxide"
+            . "&timezone=auto";
+        $aq = $this->fetch_json($openMeteoUrl);
+        if (isset($aq['current']['us_aqi']) && is_numeric($aq['current']['us_aqi'])) {
+            $cur = $aq['current'];
+            $meta = $this->classify_aqi($cur['us_aqi']);
+
+            $pollutantMap = [
+                'us_aqi_pm2_5' => 'PM2.5',
+                'us_aqi_pm10' => 'PM10',
+                'us_aqi_ozone' => 'O3',
+                'us_aqi_nitrogen_dioxide' => 'NO2',
+                'us_aqi_sulphur_dioxide' => 'SO2',
+                'us_aqi_carbon_monoxide' => 'CO',
+            ];
+            $topPollutant = '';
+            $topVal = -1;
+            foreach ($pollutantMap as $field => $label) {
+                if (isset($cur[$field]) && is_numeric($cur[$field]) && (float)$cur[$field] > $topVal) {
+                    $topVal = (float)$cur[$field];
+                    $topPollutant = $label;
+                }
+            }
+
+            $observedAt = '';
+            if (!empty($cur['time'])) {
+                $ts = strtotime((string)$cur['time']);
+                $observedAt = ($ts !== false) ? date('M j, g:i A', $ts) : (string)$cur['time'];
+            }
+
+            $this->airQuality = array_merge($meta, [
+                'pollutant' => $topPollutant,
+                'reportingArea' => '',
+                'observedAt' => $observedAt,
+                'source' => 'Open-Meteo (US EPA AQI)',
+                'sourceUrl' => 'https://www.airnow.gov/',
+            ]);
+        }
+    }
+
+    public function get_air_quality(){
+        return $this->airQuality;
     }
 
     public function get_satellite_info(){
@@ -369,8 +539,58 @@ class dwml_parser {
         $locationDesc = $this->esc($this->array_location()['description'] ?? 'Local');
         $radar = $this->get_radar_info();
         $sat = $this->get_satellite_info();
+        $aqi = $this->get_air_quality();
         $graphicalUrl = "https://forecast.weather.gov/MapClick.php?lat={$this->lat}&lon={$this->lon}&FcstType=graphical";
         $nwsPointUrl = "https://forecast.weather.gov/MapClick.php?lat={$this->lat}&lon={$this->lon}";
+
+        $aqiBannerHtml = '';
+        if (is_array($aqi)) {
+            $aqiStyle = '--aqi-color: '.$this->esc($aqi['color']).'; --aqi-text: '.$this->esc($aqi['textColor']).';';
+            $metaParts = [];
+            if (!empty($aqi['pollutant'])) {
+                $metaParts[] = '<span>Primary: <strong>'.$this->esc($aqi['pollutant']).'</strong></span>';
+            }
+            if (!empty($aqi['reportingArea'])) {
+                $metaParts[] = '<span>'.$this->esc($aqi['reportingArea']).'</span>';
+            }
+            if (!empty($aqi['observedAt'])) {
+                $metaParts[] = '<span>Observed '.$this->esc($aqi['observedAt']).'</span>';
+            }
+            $metaRowHtml = !empty($metaParts) ? '<div class="aqi-meta-row">'.implode(' &middot; ', $metaParts).'</div>' : '';
+
+            $aqiBannerHtml = '<section class="aqi-banner" style="'.$aqiStyle.'" aria-label="Current Day Air Quality Index">'
+                .'<div class="aqi-main">'
+                .'<div class="aqi-score-badge" title="US EPA Air Quality Index">'
+                .'<span class="aqi-score-value">'.$this->esc($aqi['aqi']).'</span>'
+                .'<span class="aqi-score-label">AQI</span>'
+                .'</div>'
+                .'<div class="aqi-info">'
+                .'<div class="aqi-heading">'
+                .'<span>Today&rsquo;s Air Quality</span>'
+                .'<span class="aqi-category-pill">'.$this->esc($aqi['category']).'</span>'
+                .'</div>'
+                .'<div class="aqi-advice">'.$this->esc($aqi['advice']).'</div>'
+                .'<div class="aqi-scale" role="img" aria-label="AQI '.$this->esc($aqi['aqi']).' - '.$this->esc($aqi['category']).' on EPA 0 to 500 scale">'
+                .'<span class="aqi-scale-seg" style="background:#00e400;" title="0-50 Good"></span>'
+                .'<span class="aqi-scale-seg" style="background:#ffff00;" title="51-100 Moderate"></span>'
+                .'<span class="aqi-scale-seg" style="background:#ff7e00;" title="101-150 Unhealthy for Sensitive Groups"></span>'
+                .'<span class="aqi-scale-seg" style="background:#ff0000;" title="151-200 Unhealthy"></span>'
+                .'<span class="aqi-scale-seg" style="background:#8f3f97;" title="201-300 Very Unhealthy"></span>'
+                .'<span class="aqi-scale-seg" style="background:#7e0023;" title="301+ Hazardous"></span>'
+                .'<span class="aqi-scale-marker" style="left:'.$this->esc($aqi['scalePercent']).'%;"></span>'
+                .'</div>'
+                .'</div>'
+                .'</div>'
+                .'<div class="aqi-meta">'
+                .$metaRowHtml
+                .'<div class="aqi-meta-row">'
+                .'<span>Source: '.$this->esc($aqi['source']).'</span>'
+                .'&middot;'
+                .'<a href="'.$this->esc($aqi['sourceUrl']).'" target="_blank" rel="noopener noreferrer">AirNow.gov &#x2197;</a>'
+                .'</div>'
+                .'</div>'
+                .'</section>';
+        }
 
         $radarJson = json_encode($radar, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
         $satJson = json_encode($sat, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
@@ -762,6 +982,153 @@ class dwml_parser {
             .footer-meta {
                 color: var(--text-muted);
             }
+            .aqi-banner {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                flex-wrap: wrap;
+                gap: 0.9rem 1.25rem;
+                margin-top: 0.9rem;
+                padding: 0.85rem 1rem;
+                background-color: var(--bg-surface);
+                border: 1px solid var(--border-color);
+                border-left: 6px solid var(--aqi-color, var(--accent-color));
+                border-radius: 0.5rem;
+                text-align: left;
+            }
+            .aqi-main {
+                display: flex;
+                align-items: center;
+                gap: 0.9rem;
+                flex: 1 1 320px;
+                min-width: 0;
+            }
+            .aqi-score-badge {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                min-width: 72px;
+                padding: 0.45rem 0.65rem;
+                border-radius: 0.5rem;
+                background-color: var(--aqi-color, var(--badge-bg));
+                color: var(--aqi-text, var(--text-primary));
+                font-weight: 700;
+                line-height: 1.1;
+                box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+                flex-shrink: 0;
+            }
+            .aqi-score-value {
+                font-size: 1.55rem;
+                letter-spacing: -0.02em;
+            }
+            .aqi-score-label {
+                font-size: 0.68rem;
+                text-transform: uppercase;
+                letter-spacing: 0.08em;
+                opacity: 0.9;
+                margin-top: 0.15rem;
+            }
+            .aqi-info {
+                flex: 1 1 auto;
+                min-width: 0;
+            }
+            .aqi-heading {
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 0.45rem;
+                font-size: 0.98rem;
+                font-weight: 600;
+                margin-bottom: 0.2rem;
+            }
+            .aqi-category-pill {
+                display: inline-flex;
+                align-items: center;
+                padding: 0.12rem 0.55rem;
+                border-radius: 999px;
+                background-color: var(--aqi-color, var(--badge-bg));
+                color: var(--aqi-text, var(--text-primary));
+                font-size: 0.78rem;
+                font-weight: 700;
+            }
+            .aqi-advice {
+                font-size: 0.84rem;
+                color: var(--text-muted);
+                margin-bottom: 0.45rem;
+            }
+            .aqi-scale {
+                position: relative;
+                display: grid;
+                grid-template-columns: repeat(6, 1fr);
+                height: 7px;
+                border-radius: 999px;
+                overflow: visible;
+                max-width: 340px;
+                background: var(--border-color);
+            }
+            .aqi-scale-seg {
+                height: 100%;
+            }
+            .aqi-scale-seg:first-child {
+                border-radius: 999px 0 0 999px;
+            }
+            .aqi-scale-seg:nth-child(6) {
+                border-radius: 0 999px 999px 0;
+            }
+            .aqi-scale-marker {
+                position: absolute;
+                top: 50%;
+                width: 13px;
+                height: 13px;
+                border-radius: 50%;
+                background-color: var(--bg-page);
+                border: 3px solid var(--text-primary);
+                transform: translate(-50%, -50%);
+                box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+            }
+            .aqi-meta {
+                display: flex;
+                flex-direction: column;
+                align-items: flex-end;
+                gap: 0.25rem;
+                font-size: 0.8rem;
+                color: var(--text-muted);
+                flex-shrink: 0;
+            }
+            .aqi-meta-row {
+                display: flex;
+                flex-wrap: wrap;
+                justify-content: flex-end;
+                gap: 0.4rem;
+            }
+            .period-aqi {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.3rem;
+                padding: 0.12rem 0.5rem;
+                border-radius: 999px;
+                background-color: var(--aqi-color, var(--badge-bg));
+                color: var(--aqi-text, var(--text-primary));
+                font-size: 0.76rem;
+                font-weight: 700;
+                margin-bottom: 0.35rem;
+                line-height: 1.3;
+            }
+            .detail-badge-aqi {
+                background-color: var(--aqi-color, var(--badge-bg));
+                color: var(--aqi-text, var(--text-primary));
+                border-color: transparent;
+                font-weight: 700;
+            }
+            @media (max-width: 768px) {
+                .aqi-meta {
+                    align-items: flex-start;
+                }
+                .aqi-meta-row {
+                    justify-content: flex-start;
+                }
+            }
         </style>
     </head>
     <body><div class="container text-center mt-4 mb-4">
@@ -774,7 +1141,7 @@ class dwml_parser {
             <button type="button" class="toolbar-btn" onclick="openImageryModal(\'satellite\')">&#x1F6F0;&#xFE0F; Satellite ('.$this->esc($sat['label']).')</button>
             <a class="toolbar-btn" href="'.$this->esc($graphicalUrl).'" target="_blank" rel="noopener noreferrer">&#x1F4C8; Hourly Graph &#x2197;</a>
             <a class="toolbar-btn" href="'.$this->esc($nwsPointUrl).'" target="_blank" rel="noopener noreferrer">&#x1F310; NWS Forecast &#x2197;</a>
-        </div>
+        </div>'.$aqiBannerHtml.'
         <p class="hint-meta">Click any forecast period below for hourly breakdown and detailed metrics.</p>
         <table class="table table-bordered mt-3">';
                 
@@ -814,11 +1181,17 @@ class dwml_parser {
             if (!empty($item['temp'])) {
                 $tempText = '<div class="period-temp">'.$this->esc($item['temp']['label']).': '.$this->esc($item['temp']['value']).'&deg;F</div>';
             }
+            $periodAqiHtml = '';
+            if ($rowIdx === 0 && is_array($aqi)) {
+                $rowAqiStyle = '--aqi-color: '.$this->esc($aqi['color']).'; --aqi-text: '.$this->esc($aqi['textColor']).';';
+                $periodAqiHtml = '<div><span class="period-aqi" style="'.$rowAqiStyle.'" title="'.$this->esc('AQI '.$aqi['aqi'].' - '.$aqi['category']).'">AQI '.$this->esc($aqi['aqi']).' &middot; '.$this->esc($aqi['category']).'</span></div>';
+            }
 
             $output .= '<tr id="forecast-row-'.$rowIdx.'" class="forecast-row'.$altClass.'" onclick="toggleDayDetail('.$rowIdx.', event)">'
                 .'<td class="period-cell" align="center">'
                 .'<h3 class="period-title">'.$this->esc($k).'</h3>'
                 .$tempText
+                .$periodAqiHtml
                 .'<button id="detail-btn-'.$rowIdx.'" type="button" class="detail-toggle-btn" aria-expanded="false" aria-controls="detail-row-'.$rowIdx.'" onclick="event.stopPropagation(); toggleDayDetail('.$rowIdx.', event)">Details &#x25BE;</button>'
                 .'</td>'
                 .'<td><img src="'.$this->esc($item['icon']).'" alt="'.$this->esc($item['summary']).'" /></td>'
@@ -832,6 +1205,11 @@ class dwml_parser {
             }
             if ($item['precip'] !== null && $item['precip'] !== '') {
                 $badges[] = '<span class="detail-badge">Precip: '.$this->esc($item['precip']).'%</span>';
+            }
+            if ($rowIdx === 0 && is_array($aqi)) {
+                $detailAqiStyle = '--aqi-color: '.$this->esc($aqi['color']).'; --aqi-text: '.$this->esc($aqi['textColor']).';';
+                $pollutantSuffix = !empty($aqi['pollutant']) ? ' ('.$this->esc($aqi['pollutant']).')' : '';
+                $badges[] = '<span class="detail-badge detail-badge-aqi" style="'.$detailAqiStyle.'">AQI: '.$this->esc($aqi['aqi']).' &ndash; '.$this->esc($aqi['category']).$pollutantSuffix.'</span>';
             }
             if (!empty($item['summary'])) {
                 $badges[] = '<span class="detail-badge">'.$this->esc($item['summary']).'</span>';
@@ -889,9 +1267,10 @@ class dwml_parser {
 // Runtime Service Loop Execution
 $cachedNwsMeta = null;
 while (true) {
-    $dwml = new dwml_parser($url, $lat, $lon, $cachedNwsMeta);
+    $dwml = new dwml_parser($url, $lat, $lon, $cachedNwsMeta, $airnowApiKey);
     if ($dwml->get_url()) {
         $dwml->fetch_nws_details();
+        $dwml->fetch_air_quality();
         $cachedNwsMeta = $dwml->get_nws_meta();
 
         $lines = $dwml->array_forecast();
