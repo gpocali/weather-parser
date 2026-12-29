@@ -31,6 +31,7 @@ fi
 if [ -f "$CONFIG_PATH" ]; then
     echo "Backing up existing configuration to $BACKUP_PATH..."
     cp "$CONFIG_PATH" "$BACKUP_PATH"
+    chmod 600 "$BACKUP_PATH"
 
     if [ -s "$CONFIG_PATH" ] && [ -n "$(tail -c 1 "$CONFIG_PATH")" ]; then
         printf '\n' >> "$CONFIG_PATH"

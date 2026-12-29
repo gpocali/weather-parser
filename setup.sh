@@ -9,6 +9,8 @@ INIT_PATH="/etc/init.d/weather-parser"
 REPO_SRC_DIR="/etc/weather-parser"
 IMAGE_NAME="weather-parser:latest"
 CONTAINER_NAME="weather-parser"
+CONTAINER_UID=10001
+CONTAINER_GID=10001
 
 # Remote Tracking Git Repository
 GIT_REPO_URL="https://github.com/gpocali/weather-parser.git"
@@ -133,28 +135,43 @@ EOF
                     ;;
             esac
         fi
-        TMP_KEY="$ACTIVE_CERT_DIR/.server.key.tmp.$$"
-        TMP_CERT="$ACTIVE_CERT_DIR/.server.crt.tmp.$$"
-        TMP_PEM="$ACTIVE_CERT_DIR/.server.pem.tmp.$$"
-        echo "==> Generating initial X.509 self-signed TLS PEM for ${RESOLVED_DOMAIN} in $ACTIVE_CERT_DIR..."
-        if ! openssl req -x509 -nodes -days "${SSL_CERT_DAYS:-365}" -newkey rsa:2048 \
-            -keyout "$TMP_KEY" \
-            -out "$TMP_CERT" \
-            -subj "/CN=${RESOLVED_DOMAIN}" \
-            -addext "basicConstraints=critical,CA:FALSE" \
-            -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
-            -addext "extendedKeyUsage=serverAuth" \
-            -addext "subjectAltName=${SAN_ENTRIES}" 2>/dev/null; then
-            openssl req -x509 -nodes -days "${SSL_CERT_DAYS:-365}" -newkey rsa:2048 \
+        (
+            umask 077
+            TMP_KEY="$ACTIVE_CERT_DIR/.server.key.tmp.$$"
+            TMP_CERT="$ACTIVE_CERT_DIR/.server.crt.tmp.$$"
+            TMP_PEM="$ACTIVE_CERT_DIR/.server.pem.tmp.$$"
+            trap 'rm -f "$TMP_KEY" "$TMP_CERT" "$TMP_PEM"' EXIT INT TERM
+            echo "==> Generating initial X.509 ECDSA P-256 self-signed TLS PEM for ${RESOLVED_DOMAIN} in $ACTIVE_CERT_DIR..."
+            if ! openssl req -x509 -nodes -sha256 -days "${SSL_CERT_DAYS:-365}" \
+                -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
                 -keyout "$TMP_KEY" \
                 -out "$TMP_CERT" \
                 -subj "/CN=${RESOLVED_DOMAIN}" \
-                -addext "subjectAltName=${SAN_ENTRIES}"
-        fi
-        cat "$TMP_CERT" "$TMP_KEY" > "$TMP_PEM"
-        chmod 600 "$TMP_PEM"
-        mv -f "$TMP_PEM" "$ACTIVE_CERT_DIR/server.pem"
-        rm -f "$TMP_KEY" "$TMP_CERT"
+                -addext "basicConstraints=critical,CA:FALSE" \
+                -addext "keyUsage=critical,digitalSignature" \
+                -addext "extendedKeyUsage=serverAuth" \
+                -addext "subjectAltName=${SAN_ENTRIES}" 2>/dev/null; then
+                openssl req -x509 -nodes -sha256 -days "${SSL_CERT_DAYS:-365}" \
+                    -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                    -keyout "$TMP_KEY" \
+                    -out "$TMP_CERT" \
+                    -subj "/CN=${RESOLVED_DOMAIN}" \
+                    -addext "subjectAltName=${SAN_ENTRIES}"
+            fi
+            cat "$TMP_CERT" "$TMP_KEY" > "$TMP_PEM"
+            chmod 600 "$TMP_PEM"
+            mv -f "$TMP_PEM" "$ACTIVE_CERT_DIR/server.pem"
+            rm -f "$TMP_KEY" "$TMP_CERT"
+            trap - EXIT INT TERM
+        )
+    fi
+
+    # Set least-privilege ownership/permissions matching the non-root container user (UID/GID 10001)
+    chown "root:${CONTAINER_GID}" "$CONFIG_PATH" && chmod 640 "$CONFIG_PATH"
+    chown -R "${CONTAINER_UID}:${CONTAINER_GID}" "$ACTIVE_CERT_DIR" "$ACTIVE_OUTPUT_DIR"
+    chmod 700 "$ACTIVE_CERT_DIR"
+    if [ -f "$ACTIVE_CERT_DIR/server.pem" ]; then
+        chmod 600 "$ACTIVE_CERT_DIR/server.pem"
     fi
 
     if command -v lbu >/dev/null 2>&1; then
@@ -236,7 +253,7 @@ install_service() {
     fi
 
     echo "==> Building Docker Image ($IMAGE_NAME)..."
-    docker build -t "$IMAGE_NAME" "$REPO_SRC_DIR"
+    docker build --pull -t "$IMAGE_NAME" "$REPO_SRC_DIR"
 
     echo "==> Registering OpenRC Service ($INIT_PATH)..."
     cp "$REPO_SRC_DIR/weather-parser.init" "$INIT_PATH"
@@ -300,7 +317,7 @@ update_service() {
     fi
 
     echo "==> Rebuilding Docker Image ($IMAGE_NAME)..."
-    docker build -t "$IMAGE_NAME" "$REPO_SRC_DIR"
+    docker build --pull -t "$IMAGE_NAME" "$REPO_SRC_DIR"
 
     echo "==> Restarting Weather Parser Docker Service..."
     rc-service weather-parser restart
@@ -331,8 +348,16 @@ uninstall_service() {
     if [ -f "$CONFIG_PATH" ]; then
         . "$CONFIG_PATH"
         if [ -n "${OUTPUT_DIR:-}" ] && [ -d "$OUTPUT_DIR" ]; then
-            echo "Removing generated web assets directory ($OUTPUT_DIR)..."
-            rm -rf "$OUTPUT_DIR"
+            _clean_out="${OUTPUT_DIR%/}"
+            case "$_clean_out" in
+                ""|"/"|"/var"|"/var/www"|"/opt"|"/etc"|"/usr"|"/home"|"/root")
+                    echo "Warning: Refusing to remove unsafe OUTPUT_DIR path ($OUTPUT_DIR)." >&2
+                    ;;
+                *)
+                    echo "Removing generated web assets directory ($OUTPUT_DIR)..."
+                    rm -rf "$OUTPUT_DIR"
+                    ;;
+            esac
         fi
     fi
 

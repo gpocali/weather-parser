@@ -21,13 +21,39 @@ if ($configFile === null) {
 }
 
 $config = parse_ini_file($configFile);
-date_default_timezone_set($config['TIMEZONE'] ?? 'US/Eastern');
+if (!is_array($config)) {
+    fwrite(STDERR, "Failed to parse configuration file: {$configFile}\n");
+    exit(1);
+}
 
-$lat = $config['LATITUDE'] ?? '40.7128';
-$lon = $config['LONGITUDE'] ?? '-74.0060';
+$tz = trim((string)($config['TIMEZONE'] ?? 'US/Eastern'));
+$validTimezones = timezone_identifiers_list(DateTimeZone::ALL_WITH_BC);
+if ($tz === '' || !in_array($tz, $validTimezones, true)) {
+    fwrite(STDERR, "Warning: Invalid TIMEZONE '{$tz}'; defaulting to UTC.\n");
+    $tz = 'UTC';
+}
+date_default_timezone_set($tz);
+
+$latRaw = trim((string)($config['LATITUDE'] ?? '40.7128'));
+$lonRaw = trim((string)($config['LONGITUDE'] ?? '-74.0060'));
+if (!is_numeric($latRaw) || (float)$latRaw < -90.0 || (float)$latRaw > 90.0) {
+    fwrite(STDERR, "Invalid LATITUDE '{$latRaw}'; expected numeric value between -90 and 90.\n");
+    exit(1);
+}
+if (!is_numeric($lonRaw) || (float)$lonRaw < -180.0 || (float)$lonRaw > 180.0) {
+    fwrite(STDERR, "Invalid LONGITUDE '{$lonRaw}'; expected numeric value between -180 and 180.\n");
+    exit(1);
+}
+$lat = (string)(float)$latRaw;
+$lon = (string)(float)$lonRaw;
+
 $airnowApiKey = trim((string)(getenv('AIRNOW_API_KEY') ?: ($config['AIRNOW_API_KEY'] ?? '')));
-$outputDir = rtrim($config['OUTPUT_DIR'] ?? '/var/www/weather', '/');
-$url = "https://forecast.weather.gov/MapClick.php?lat={$lat}&lon={$lon}&unit=0&lg=english&FcstType=dwml";
+$outputDir = rtrim((string)($config['OUTPUT_DIR'] ?? '/var/www/weather'), '/');
+if ($outputDir === '' || $outputDir[0] !== '/') {
+    fwrite(STDERR, "Invalid OUTPUT_DIR '{$outputDir}'; expected an absolute path.\n");
+    exit(1);
+}
+$url = "https://forecast.weather.gov/MapClick.php?lat=" . rawurlencode($lat) . "&lon=" . rawurlencode($lon) . "&unit=0&lg=english&FcstType=dwml";
 
 class dwml_parser {
     private $url;
@@ -39,8 +65,76 @@ class dwml_parser {
     private $hourlyPeriods = [];
     private $airQuality = null;
 
-    private function object2array($object) { return @json_decode(@json_encode($object),1); }
-    
+    private function object2array($object) {
+        if ($object === false || $object === null) {
+            return [];
+        }
+        $encoded = json_encode($object);
+        if ($encoded === false) {
+            return [];
+        }
+        $decoded = json_decode($encoded, true);
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    private function create_https_context($timeout, $headers){
+        return stream_context_create([
+            "http" => [
+                "timeout" => $timeout,
+                "follow_location" => 1,
+                "max_redirects" => 3,
+                "header" => $headers,
+            ],
+            "ssl" => [
+                "verify_peer" => true,
+                "verify_peer_name" => true,
+                "allow_self_signed" => false,
+                "crypto_method" => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
+            ],
+        ]);
+    }
+
+    private function is_allowed_https_url($url, array $allowedDomains){
+        if (!is_string($url) || $url === '') {
+            return false;
+        }
+        $parts = parse_url($url);
+        if (!is_array($parts)) {
+            return false;
+        }
+        $scheme = strtolower((string)($parts['scheme'] ?? ''));
+        $host = strtolower((string)($parts['host'] ?? ''));
+        if ($scheme !== 'https' || $host === '') {
+            return false;
+        }
+        foreach ($allowedDomains as $domain) {
+            $domain = strtolower($domain);
+            if ($host === $domain || (strlen($host) > strlen($domain) && substr($host, -(strlen($domain) + 1)) === '.' . $domain)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function extract_between($haystack, $start, $end = null){
+        if (!is_string($haystack) || $haystack === '') {
+            return '';
+        }
+        $pos = strpos($haystack, $start);
+        if ($pos === false) {
+            return '';
+        }
+        $sub = substr($haystack, $pos + strlen($start));
+        if ($end === null) {
+            return $sub;
+        }
+        $endPos = strpos($sub, $end);
+        if ($endPos === false) {
+            return $sub;
+        }
+        return substr($sub, 0, $endPos);
+    }
+
     public function __construct($url, $lat = '40.7128', $lon = '-74.0060', $cachedMeta = null, $airnowApiKey = ''){
         $this->url = $url;
         $this->lat = (string)$lat;
@@ -50,35 +144,37 @@ class dwml_parser {
     }
 
     private function fetch_json($url){
-        $context = stream_context_create([
-            "http" => [
-                "timeout" => 15,
-                "header" => "User-Agent: weather-parser/1.0 (https://github.com/gpocali/weather-parser)\r\nAccept: application/geo+json, application/json"
-            ]
-        ]);
+        $context = $this->create_https_context(
+            15,
+            "User-Agent: weather-parser/1.0 (https://github.com/gpocali/weather-parser)\r\nAccept: application/geo+json, application/json"
+        );
         $raw = @file_get_contents($url, false, $context);
         if (empty($raw)) {
             return null;
         }
-        $decoded = @json_decode($raw, true);
+        $decoded = json_decode($raw, true);
         return is_array($decoded) ? $decoded : null;
     }
 
     public function fetch_nws_details(){
         if ($this->nwsMeta === null) {
-            $pointsUrl = "https://api.weather.gov/points/{$this->lat},{$this->lon}";
+            $pointsUrl = "https://api.weather.gov/points/" . rawurlencode($this->lat) . "," . rawurlencode($this->lon);
             $points = $this->fetch_json($pointsUrl);
             if (isset($points['properties'])) {
                 $props = $points['properties'];
+                $forecastHourly = (string)($props['forecastHourly'] ?? '');
+                if (!$this->is_allowed_https_url($forecastHourly, ['weather.gov'])) {
+                    $forecastHourly = '';
+                }
                 $this->nwsMeta = [
                     'radarStation' => $props['radarStation'] ?? '',
                     'cwa' => $props['cwa'] ?? '',
-                    'forecastHourly' => $props['forecastHourly'] ?? '',
+                    'forecastHourly' => $forecastHourly,
                 ];
             }
         }
 
-        if (!empty($this->nwsMeta['forecastHourly'])) {
+        if (!empty($this->nwsMeta['forecastHourly']) && $this->is_allowed_https_url($this->nwsMeta['forecastHourly'], ['weather.gov'])) {
             $hourly = $this->fetch_json($this->nwsMeta['forecastHourly']);
             if (isset($hourly['properties']['periods']) && is_array($hourly['properties']['periods'])) {
                 $this->hourlyPeriods = $hourly['properties']['periods'];
@@ -321,12 +417,10 @@ class dwml_parser {
     }
 
     public function get_url(){
-        $context = stream_context_create([
-            "http" => [
-                "timeout" => 30,
-                "header" => "User-Agent: Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/50.0.2661.102 Safari/537.36"
-            ]
-        ]);
+        $context = $this->create_https_context(
+            30,
+            "User-Agent: weather-parser/1.0 (https://github.com/gpocali/weather-parser)\r\nAccept: application/xml, text/xml"
+        );
         $this->rawXML = @file_get_contents($this->url, false, $context);
         if (empty($this->rawXML)) {
             fwrite(STDERR, "Warning: Failed to fetch weather data from {$this->url}\n");
@@ -336,39 +430,55 @@ class dwml_parser {
     }
     
     public function get_forecast(){
-        if (strpos($this->rawXML, '<data type="forecast">') === false) return '';
-        return explode('</data>', explode('<data type="forecast">', $this->rawXML)[1])[0];
+        return $this->extract_between($this->rawXML, '<data type="forecast">', '</data>');
     }
     
     public function get_location(){
-        return explode('</location>', explode('<location>', $this->get_forecast())[1])[0];
+        return $this->extract_between($this->get_forecast(), '<location>', '</location>');
     }
     
     public function array_location(){
-        return $this->object2array(simplexml_load_string('<xml>'.$this->get_location().'</xml>'));
+        $locXml = $this->get_location();
+        if ($locXml === '') {
+            return [];
+        }
+        $parsed = simplexml_load_string('<xml>' . $locXml . '</xml>', 'SimpleXMLElement', LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+        return $this->object2array($parsed);
     }
     
     public function get_day_name_array($layoutKey){
-        if (strpos($this->get_forecast(), '<layout-key>'.$layoutKey) === false) return [];
-        $xml = explode('</time-layout>', explode('</layout-key>', explode('<layout-key>'.$layoutKey, $this->get_forecast())[1])[1])[0];
+        $afterKey = $this->extract_between($this->get_forecast(), '<layout-key>' . $layoutKey);
+        if ($afterKey === '') {
+            return [];
+        }
+        $xml = $this->extract_between($afterKey, '</layout-key>', '</time-layout>');
+        if ($xml === '') {
+            return [];
+        }
         $array = preg_split("/\r\n|\n|\r/", trim($xml));
         $output = [];
         foreach($array as $line){
             if (strpos($line, 'period-name="') !== false) {
-                $output[] = $this->decode_xml(explode('"', explode('period-name="', $line)[1])[0]);
+                $output[] = $this->decode_xml($this->extract_between($line, 'period-name="', '"'));
             }
         }
         return $output;
     }
     
     public function get_temperature_array($layoutKey){
-        if (strpos($this->get_forecast(), 'time-layout="'.$layoutKey.'">') === false) return [];
-        $xml = explode('</temperature>', explode('</name>', explode('time-layout="'.$layoutKey.'">', $this->get_forecast())[1])[1])[0];
+        $afterKey = $this->extract_between($this->get_forecast(), 'time-layout="' . $layoutKey . '">');
+        if ($afterKey === '') {
+            return [];
+        }
+        $xml = $this->extract_between($afterKey, '</name>', '</temperature>');
+        if ($xml === '') {
+            return [];
+        }
         $array = preg_split("/\r\n|\n|\r/", trim($xml));
         $output = [];
         foreach($array as $line){
             if (strpos($line, '<value>') !== false) {
-                $output[] = explode('</value>', explode('<value>', $line)[1])[0];
+                $output[] = $this->extract_between($line, '<value>', '</value>');
             }
         }
         return $output;
@@ -388,46 +498,64 @@ class dwml_parser {
     }
     
     public function get_weather_array(){
-        $xml = explode('</weather>', explode('</name>', explode('<weather time-layout="k-p12h-', $this->get_forecast())[1])[1])[0];
+        $block = $this->extract_between($this->get_forecast(), '<weather time-layout="k-p12h-');
+        $xml = $this->extract_between($block, '</name>', '</weather>');
+        if ($xml === '') {
+            return [];
+        }
         $array = preg_split("/\r\n|\n|\r/", trim($xml));
         $output = [];
         foreach($array as $line){
             if (strpos($line, '<weather-conditions weather-summary="') !== false) {
-                $output[] = $this->decode_xml(explode('"/>', explode('<weather-conditions weather-summary="', $line)[1])[0]);
+                $output[] = $this->decode_xml($this->extract_between($line, '<weather-conditions weather-summary="', '"/>'));
             }
         }
         return $output;
     }
     
     public function get_forecast_icons_array(){
-        $xml = explode('</conditions-icon>', explode('</name>', explode('<conditions-icon type="forecast-NWS" time-layout="k-p12h-', $this->get_forecast())[1])[1])[0];
+        $block = $this->extract_between($this->get_forecast(), '<conditions-icon type="forecast-NWS" time-layout="k-p12h-');
+        $xml = $this->extract_between($block, '</name>', '</conditions-icon>');
+        if ($xml === '') {
+            return [];
+        }
         $array = preg_split("/\r\n|\n|\r/", trim($xml));
         $output = [];
         foreach($array as $line){
             if (strpos($line, '<icon-link>') !== false) {
-                $iconUrl = $this->decode_xml(explode('</icon-link>', explode('<icon-link>', $line)[1])[0]);
-                $output[] = str_replace('http://', 'https://', $iconUrl);
+                $iconUrl = $this->decode_xml($this->extract_between($line, '<icon-link>', '</icon-link>'));
+                $iconUrl = preg_replace('/^http:\/\//i', 'https://', $iconUrl);
+                $output[] = $this->is_allowed_https_url($iconUrl, ['weather.gov', 'noaa.gov']) ? $iconUrl : '';
             }
         }
         return $output;
     }
     
     public function get_text_forecast_array(){
-        $xml = explode('</wordedForecast>', explode('</name>', explode('<wordedForecast time-layout="k-p12h-', $this->get_forecast())[1])[1])[0];
+        $block = $this->extract_between($this->get_forecast(), '<wordedForecast time-layout="k-p12h-');
+        $xml = $this->extract_between($block, '</name>', '</wordedForecast>');
+        if ($xml === '') {
+            return [];
+        }
         $array = preg_split("/\r\n|\n|\r/", trim($xml));
         $output = [];
         foreach($array as $line){
             if (strpos($line, '<text>') !== false) {
-                $output[] = $this->decode_xml(explode('</text>', explode('<text>', $line)[1])[0]);
+                $output[] = $this->decode_xml($this->extract_between($line, '<text>', '</text>'));
             }
         }
         return $output;
     }
     
     public function get_period_times_array($layoutKey){
-        $forecast = $this->get_forecast();
-        if (strpos($forecast, '<layout-key>'.$layoutKey) === false) return [];
-        $xml = explode('</time-layout>', explode('</layout-key>', explode('<layout-key>'.$layoutKey, $forecast)[1])[1])[0];
+        $afterKey = $this->extract_between($this->get_forecast(), '<layout-key>' . $layoutKey);
+        if ($afterKey === '') {
+            return [];
+        }
+        $xml = $this->extract_between($afterKey, '</layout-key>', '</time-layout>');
+        if ($xml === '') {
+            return [];
+        }
         $starts = [];
         if (preg_match_all('/<start-valid-time[^>]*>([^<]+)<\/start-valid-time>/', $xml, $matches)) {
             foreach ($matches[1] as $iso) {
@@ -505,7 +633,212 @@ class dwml_parser {
     }
 
     private function esc($value){
-        return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
+        return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    public function get_client_script(){
+        return <<<'JS'
+(function() {
+    "use strict";
+
+    try {
+        if (localStorage.getItem("weather-theme") === "light") {
+            document.documentElement.setAttribute("data-theme", "light");
+        }
+    } catch (e) {}
+
+    var mediaConfig = {};
+    var lastUpdate = "";
+
+    function isSafeHttpsUrl(url) {
+        if (typeof url !== "string" || url === "") return false;
+        try {
+            var parsed = new URL(url, window.location.href);
+            return parsed.protocol === "https:";
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function updateThemeButton() {
+        var btn = document.getElementById("theme-toggle");
+        if (!btn) return;
+        var isLight = document.documentElement.getAttribute("data-theme") === "light";
+        btn.textContent = isLight ? "Dark Mode" : "Light Mode";
+        btn.setAttribute("aria-pressed", String(!isLight));
+    }
+
+    function toggleTheme() {
+        var root = document.documentElement;
+        var next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+        root.setAttribute("data-theme", next);
+        try {
+            localStorage.setItem("weather-theme", next);
+        } catch (e) {}
+        updateThemeButton();
+    }
+
+    function toggleDayDetail(index, evt) {
+        if (evt && evt.target && evt.target.closest("a")) return;
+        var detailRow = document.getElementById("detail-row-" + index);
+        var summaryRow = document.getElementById("forecast-row-" + index);
+        var btn = document.getElementById("detail-btn-" + index);
+        if (!detailRow || !summaryRow || !btn) return;
+        var willOpen = detailRow.hidden;
+        detailRow.hidden = !willOpen;
+        summaryRow.classList.toggle("is-expanded", willOpen);
+        btn.setAttribute("aria-expanded", String(willOpen));
+        btn.textContent = willOpen ? "Hide details \u25B4" : "Details \u25BE";
+    }
+
+    function setImageryView(type) {
+        var cfg = mediaConfig[type];
+        if (!cfg) return;
+        var title = document.getElementById("imagery-title");
+        var img = document.getElementById("imagery-img");
+        var status = document.getElementById("imagery-status");
+        var extLink = document.getElementById("imagery-external");
+        var tabRadar = document.getElementById("tab-radar");
+        var tabSat = document.getElementById("tab-satellite");
+
+        if (tabRadar) tabRadar.classList.toggle("is-active", type === "radar");
+        if (tabSat) tabSat.classList.toggle("is-active", type === "satellite");
+
+        title.textContent = type === "radar" ? cfg.label : ("Satellite - " + cfg.label);
+        if (isSafeHttpsUrl(cfg.viewerUrl)) {
+            extLink.href = cfg.viewerUrl;
+        } else {
+            extLink.removeAttribute("href");
+        }
+        extLink.textContent = type === "radar" ? "Open Interactive NWS Radar \u2197" : "Open NOAA GOES Viewer \u2197";
+        status.textContent = "Loading live imagery...";
+        status.hidden = false;
+
+        if (!isSafeHttpsUrl(cfg.loopUrl)) {
+            status.textContent = "Unable to load live preview image. Use the link below to open the viewer directly.";
+            img.removeAttribute("src");
+            return;
+        }
+
+        var cacheBust = (cfg.loopUrl.indexOf("?") === -1 ? "?" : "&") + "_t=" + Date.now();
+        img.dataset.fallbackTried = "0";
+        img.alt = title.textContent;
+        img.onload = function() {
+            status.hidden = true;
+        };
+        img.onerror = function() {
+            if (isSafeHttpsUrl(cfg.fallbackImgUrl) && img.dataset.fallbackTried === "0") {
+                img.dataset.fallbackTried = "1";
+                img.src = cfg.fallbackImgUrl + (cfg.fallbackImgUrl.indexOf("?") === -1 ? "?" : "&") + "_t=" + Date.now();
+            } else {
+                status.textContent = "Unable to load live preview image. Use the link below to open the viewer directly.";
+                status.hidden = false;
+            }
+        };
+        img.src = cfg.loopUrl + cacheBust;
+    }
+
+    function openImageryModal(type) {
+        var dialog = document.getElementById("imagery-dialog");
+        if (!dialog) return;
+        setImageryView(type);
+        if (typeof dialog.showModal === "function") {
+            if (!dialog.open) dialog.showModal();
+        } else {
+            dialog.setAttribute("open", "");
+        }
+    }
+
+    function closeImageryModal() {
+        var dialog = document.getElementById("imagery-dialog");
+        if (!dialog) return;
+        if (typeof dialog.close === "function") {
+            dialog.close();
+        } else {
+            dialog.removeAttribute("open");
+        }
+    }
+
+    function checkLastUpdate() {
+        if (!lastUpdate || typeof window.fetch !== "function") return;
+        fetch("lastUpdate", { cache: "no-store" })
+            .then(function(res) {
+                if (!res.ok) return null;
+                return res.text();
+            })
+            .then(function(text) {
+                if (typeof text !== "string") return;
+                var trimmed = text.trim();
+                if (trimmed !== "" && trimmed !== lastUpdate) {
+                    window.location.reload();
+                }
+            })
+            .catch(function() {});
+    }
+
+    document.addEventListener("DOMContentLoaded", function() {
+        var body = document.body;
+        if (body) {
+            lastUpdate = body.dataset.lastUpdate || "";
+            if (body.dataset.mediaConfig) {
+                try {
+                    mediaConfig = JSON.parse(body.dataset.mediaConfig) || {};
+                } catch (e) {
+                    mediaConfig = {};
+                }
+            }
+        }
+
+        updateThemeButton();
+
+        var themeBtn = document.getElementById("theme-toggle");
+        if (themeBtn) {
+            themeBtn.addEventListener("click", toggleTheme);
+        }
+
+        document.querySelectorAll("[data-open-imagery]").forEach(function(el) {
+            el.addEventListener("click", function() {
+                openImageryModal(el.dataset.openImagery);
+            });
+        });
+
+        document.querySelectorAll("[data-set-imagery]").forEach(function(el) {
+            el.addEventListener("click", function() {
+                setImageryView(el.dataset.setImagery);
+            });
+        });
+
+        var closeBtn = document.getElementById("imagery-close");
+        if (closeBtn) {
+            closeBtn.addEventListener("click", closeImageryModal);
+        }
+
+        var dialog = document.getElementById("imagery-dialog");
+        if (dialog) {
+            dialog.addEventListener("click", function(e) {
+                if (e.target === dialog) closeImageryModal();
+            });
+        }
+
+        document.querySelectorAll("tr[data-detail-index]").forEach(function(row) {
+            row.addEventListener("click", function(evt) {
+                toggleDayDetail(row.dataset.detailIndex, evt);
+            });
+        });
+
+        document.querySelectorAll("button[data-detail-toggle]").forEach(function(btn) {
+            btn.addEventListener("click", function(evt) {
+                evt.stopPropagation();
+                toggleDayDetail(btn.dataset.detailToggle, evt);
+            });
+        });
+
+        if (lastUpdate) {
+            window.setInterval(checkLastUpdate, 10000);
+        }
+    });
+})();
+JS;
     }
 
     public function array_forecast(){
@@ -540,8 +873,8 @@ class dwml_parser {
         $radar = $this->get_radar_info();
         $sat = $this->get_satellite_info();
         $aqi = $this->get_air_quality();
-        $graphicalUrl = "https://forecast.weather.gov/MapClick.php?lat={$this->lat}&lon={$this->lon}&FcstType=graphical";
-        $nwsPointUrl = "https://forecast.weather.gov/MapClick.php?lat={$this->lat}&lon={$this->lon}";
+        $graphicalUrl = "https://forecast.weather.gov/MapClick.php?lat=" . rawurlencode($this->lat) . "&lon=" . rawurlencode($this->lon) . "&FcstType=graphical";
+        $nwsPointUrl = "https://forecast.weather.gov/MapClick.php?lat=" . rawurlencode($this->lat) . "&lon=" . rawurlencode($this->lon);
 
         $aqiBannerHtml = '';
         if (is_array($aqi)) {
@@ -592,8 +925,12 @@ class dwml_parser {
                 .'</section>';
         }
 
-        $radarJson = json_encode($radar, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-        $satJson = json_encode($sat, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+        $mediaConfigJson = json_encode(
+            ['radar' => $radar, 'satellite' => $sat],
+            JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+        );
+        $mediaConfigAttr = $this->esc($mediaConfigJson !== false ? $mediaConfigJson : '{}');
+        $lastUpdateAttr = $this->esc($date);
         
         $header = '<!doctype html>
 <html lang="en" data-theme="dark">
@@ -602,122 +939,76 @@ class dwml_parser {
         <title>Local Weather Forecast - '.$locationDesc.'</title>
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="color-scheme" content="dark light">
-        <script>
-            (function() {
-                try {
-                    if (localStorage.getItem("weather-theme") === "light") {
-                        document.documentElement.setAttribute("data-theme", "light");
-                    }
-                } catch (e) {}
-            })();
-            const MEDIA_CONFIG = {
-                radar: '.$radarJson.',
-                satellite: '.$satJson.'
-            };
-            function toggleTheme() {
-                const root = document.documentElement;
-                const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
-                root.setAttribute("data-theme", next);
-                try { localStorage.setItem("weather-theme", next); } catch (e) {}
-                updateThemeButton();
-            }
-            function updateThemeButton() {
-                const btn = document.getElementById("theme-toggle");
-                if (!btn) return;
-                const isLight = document.documentElement.getAttribute("data-theme") === "light";
-                btn.textContent = isLight ? "Dark Mode" : "Light Mode";
-                btn.setAttribute("aria-pressed", String(!isLight));
-            }
-            function toggleDayDetail(index, evt) {
-                if (evt && evt.target && evt.target.closest("a")) return;
-                const detailRow = document.getElementById("detail-row-" + index);
-                const summaryRow = document.getElementById("forecast-row-" + index);
-                const btn = document.getElementById("detail-btn-" + index);
-                if (!detailRow || !summaryRow || !btn) return;
-                const willOpen = detailRow.hidden;
-                detailRow.hidden = !willOpen;
-                summaryRow.classList.toggle("is-expanded", willOpen);
-                btn.setAttribute("aria-expanded", String(willOpen));
-                btn.textContent = willOpen ? "Hide details \u25B4" : "Details \u25BE";
-            }
-            function openImageryModal(type) {
-                const dialog = document.getElementById("imagery-dialog");
-                if (!dialog) return;
-                setImageryView(type);
-                if (typeof dialog.showModal === "function") {
-                    if (!dialog.open) dialog.showModal();
-                } else {
-                    dialog.setAttribute("open", "");
-                }
-            }
-            function closeImageryModal() {
-                const dialog = document.getElementById("imagery-dialog");
-                if (!dialog) return;
-                if (typeof dialog.close === "function") {
-                    dialog.close();
-                } else {
-                    dialog.removeAttribute("open");
-                }
-            }
-            function setImageryView(type) {
-                const cfg = MEDIA_CONFIG[type];
-                if (!cfg) return;
-                const title = document.getElementById("imagery-title");
-                const img = document.getElementById("imagery-img");
-                const status = document.getElementById("imagery-status");
-                const extLink = document.getElementById("imagery-external");
-                const tabRadar = document.getElementById("tab-radar");
-                const tabSat = document.getElementById("tab-satellite");
-
-                if (tabRadar) tabRadar.classList.toggle("is-active", type === "radar");
-                if (tabSat) tabSat.classList.toggle("is-active", type === "satellite");
-
-                title.textContent = type === "radar" ? cfg.label : ("Satellite - " + cfg.label);
-                extLink.href = cfg.viewerUrl;
-                extLink.textContent = type === "radar" ? "Open Interactive NWS Radar \u2197" : "Open NOAA GOES Viewer \u2197";
-                status.textContent = "Loading live imagery...";
-                status.hidden = false;
-
-                const cacheBust = (cfg.loopUrl.indexOf("?") === -1 ? "?" : "&") + "_t=" + Date.now();
-                img.dataset.fallbackTried = "0";
-                img.alt = title.textContent;
-                img.onload = function() {
-                    status.hidden = true;
-                };
-                img.onerror = function() {
-                    if (cfg.fallbackImgUrl && img.dataset.fallbackTried === "0") {
-                        img.dataset.fallbackTried = "1";
-                        img.src = cfg.fallbackImgUrl + "?_t=" + Date.now();
-                    } else {
-                        status.textContent = "Unable to load live preview image. Use the link below to open the viewer directly.";
-                        status.hidden = false;
-                    }
-                };
-                img.src = cfg.loopUrl + cacheBust;
-            }
-            function checkLastUpdate() {
-                const xhttp = new XMLHttpRequest();
-                xhttp.onload = function() {
-                    if (this.responseText.trim() !== "'.$date.'") {
-                        location.reload();
-                    }
-                }
-                xhttp.open("GET", "lastUpdate", true);
-                xhttp.send();
-            }
-            setInterval(checkLastUpdate, 10000);
-            document.addEventListener("DOMContentLoaded", function() {
-                updateThemeButton();
-                const dialog = document.getElementById("imagery-dialog");
-                if (dialog) {
-                    dialog.addEventListener("click", function(e) {
-                        if (e.target === dialog) closeImageryModal();
-                    });
-                }
-            });
-        </script>
-        <link rel="stylesheet" href="https://stackpath.bootstrapcdn.com/bootstrap/4.3.1/css/bootstrap.min.css">
+        <script src="app.js"></script>
         <style>
+            *, *::before, *::after {
+                box-sizing: border-box;
+            }
+            html {
+                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+                line-height: 1.5;
+            }
+            body {
+                margin: 0;
+                font-size: 1rem;
+                font-weight: 400;
+                background-color: var(--bg-page);
+                color: var(--text-primary);
+            }
+            h2, h3, h5 {
+                margin-top: 0;
+                margin-bottom: 0.5rem;
+                font-weight: 500;
+                line-height: 1.2;
+            }
+            h2 { font-size: 2rem; }
+            h3 { font-size: 1.75rem; }
+            h5 { font-size: 1.25rem; }
+            p { margin-top: 0; margin-bottom: 1rem; }
+            .container {
+                width: 100%;
+                max-width: 1140px;
+                padding-right: 15px;
+                padding-left: 15px;
+                margin-right: auto;
+                margin-left: auto;
+            }
+            .text-center { text-align: center; }
+            .mt-3 { margin-top: 1rem; }
+            .mt-4 { margin-top: 1.5rem; }
+            .mb-0 { margin-bottom: 0; }
+            .mb-2 { margin-bottom: 0.5rem; }
+            .mb-4 { margin-bottom: 1.5rem; }
+            .table-responsive {
+                display: block;
+                width: 100%;
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+            }
+            .table {
+                width: 100%;
+                margin-bottom: 1rem;
+                border-collapse: collapse;
+                background-color: var(--bg-surface);
+                color: var(--text-primary);
+            }
+            .table th,
+            .table td {
+                padding: 0.75rem;
+                vertical-align: middle;
+                border-top: 1px solid var(--border-color);
+            }
+            .table-bordered {
+                border: 1px solid var(--border-color);
+            }
+            .table-bordered td,
+            .table-bordered th {
+                border: 1px solid var(--border-color);
+            }
+            .table-sm th,
+            .table-sm td {
+                padding: 0.3rem;
+            }
             :root,
             [data-theme="dark"] {
                 color-scheme: dark;
@@ -754,10 +1045,6 @@ class dwml_parser {
                 --badge-bg: #e9ecef;
                 --accent-color: #0056b3;
                 --icon-filter: none;
-            }
-            body {
-                background-color: var(--bg-page);
-                color: var(--text-primary);
             }
             .page-header {
                 display: flex;
@@ -1131,14 +1418,14 @@ class dwml_parser {
             }
         </style>
     </head>
-    <body><div class="container text-center mt-4 mb-4">
+    <body data-last-update="'.$lastUpdateAttr.'" data-media-config="'.$mediaConfigAttr.'"><div class="container text-center mt-4 mb-4">
         <div class="page-header">
             <h2 class="mb-0">Local Weather Forecast - '.$locationDesc.'</h2>
-            <button id="theme-toggle" type="button" class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle color theme">Light Mode</button>
+            <button id="theme-toggle" type="button" class="theme-toggle" aria-label="Toggle color theme">Light Mode</button>
         </div>
         <div class="media-toolbar" role="toolbar" aria-label="Radar, satellite, and detailed forecast links">
-            <button type="button" class="toolbar-btn" onclick="openImageryModal(\'radar\')">&#x1F4E1; '.$this->esc($radar['label']).'</button>
-            <button type="button" class="toolbar-btn" onclick="openImageryModal(\'satellite\')">&#x1F6F0;&#xFE0F; Satellite ('.$this->esc($sat['label']).')</button>
+            <button type="button" class="toolbar-btn" data-open-imagery="radar">&#x1F4E1; '.$this->esc($radar['label']).'</button>
+            <button type="button" class="toolbar-btn" data-open-imagery="satellite">&#x1F6F0;&#xFE0F; Satellite ('.$this->esc($sat['label']).')</button>
             <a class="toolbar-btn" href="'.$this->esc($graphicalUrl).'" target="_blank" rel="noopener noreferrer">&#x1F4C8; Hourly Graph &#x2197;</a>
             <a class="toolbar-btn" href="'.$this->esc($nwsPointUrl).'" target="_blank" rel="noopener noreferrer">&#x1F310; NWS Forecast &#x2197;</a>
         </div>'.$aqiBannerHtml.'
@@ -1154,9 +1441,9 @@ class dwml_parser {
             <div class="dialog-head">
                 <h5 id="imagery-title" class="mb-0">Weather Imagery</h5>
                 <div class="dialog-tabs">
-                    <button id="tab-radar" type="button" class="toolbar-btn" onclick="setImageryView(\'radar\')">Radar</button>
-                    <button id="tab-satellite" type="button" class="toolbar-btn" onclick="setImageryView(\'satellite\')">Satellite</button>
-                    <button type="button" class="toolbar-btn" onclick="closeImageryModal()" aria-label="Close imagery dialog">&times; Close</button>
+                    <button id="tab-radar" type="button" class="toolbar-btn" data-set-imagery="radar">Radar</button>
+                    <button id="tab-satellite" type="button" class="toolbar-btn" data-set-imagery="satellite">Satellite</button>
+                    <button id="imagery-close" type="button" class="toolbar-btn" aria-label="Close imagery dialog">&times; Close</button>
                 </div>
             </div>
             <div class="dialog-body">
@@ -1187,14 +1474,18 @@ class dwml_parser {
                 $periodAqiHtml = '<div><span class="period-aqi" style="'.$rowAqiStyle.'" title="'.$this->esc('AQI '.$aqi['aqi'].' - '.$aqi['category']).'">AQI '.$this->esc($aqi['aqi']).' &middot; '.$this->esc($aqi['category']).'</span></div>';
             }
 
-            $output .= '<tr id="forecast-row-'.$rowIdx.'" class="forecast-row'.$altClass.'" onclick="toggleDayDetail('.$rowIdx.', event)">'
+            $iconCellHtml = ($item['icon'] !== '')
+                ? '<img src="'.$this->esc($item['icon']).'" alt="'.$this->esc($item['summary']).'" />'
+                : $this->esc($item['summary']);
+
+            $output .= '<tr id="forecast-row-'.$rowIdx.'" class="forecast-row'.$altClass.'" data-detail-index="'.$rowIdx.'">'
                 .'<td class="period-cell" align="center">'
                 .'<h3 class="period-title">'.$this->esc($k).'</h3>'
                 .$tempText
                 .$periodAqiHtml
-                .'<button id="detail-btn-'.$rowIdx.'" type="button" class="detail-toggle-btn" aria-expanded="false" aria-controls="detail-row-'.$rowIdx.'" onclick="event.stopPropagation(); toggleDayDetail('.$rowIdx.', event)">Details &#x25BE;</button>'
+                .'<button id="detail-btn-'.$rowIdx.'" type="button" class="detail-toggle-btn" data-detail-toggle="'.$rowIdx.'" aria-expanded="false" aria-controls="detail-row-'.$rowIdx.'">Details &#x25BE;</button>'
                 .'</td>'
-                .'<td><img src="'.$this->esc($item['icon']).'" alt="'.$this->esc($item['summary']).'" /></td>'
+                .'<td>'.$iconCellHtml.'</td>'
                 .'<td>'.$this->esc($item['text']).'</td>'
                 .'</tr>';
 
@@ -1264,6 +1555,28 @@ class dwml_parser {
     }
 }
 
+function write_file_atomic($path, $contents){
+    $dir = dirname($path);
+    $tmp = @tempnam($dir, '.tmp-weather-');
+    if ($tmp === false) {
+        fwrite(STDERR, "Error: Failed to create temporary file in {$dir}\n");
+        return false;
+    }
+    $bytes = @file_put_contents($tmp, $contents, LOCK_EX);
+    if ($bytes === false || $bytes !== strlen($contents)) {
+        @unlink($tmp);
+        fwrite(STDERR, "Error: Failed to write temporary file {$tmp}\n");
+        return false;
+    }
+    @chmod($tmp, 0644);
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        fwrite(STDERR, "Error: Failed to move {$tmp} to {$path}\n");
+        return false;
+    }
+    return true;
+}
+
 // Runtime Service Loop Execution
 $cachedNwsMeta = null;
 while (true) {
@@ -1297,12 +1610,16 @@ while (true) {
         $date = date("Y-m-d H:i:s T");
 
         if (!is_dir($outputDir)) {
-            mkdir($outputDir, 0755, true);
+            @mkdir($outputDir, 0755, true);
         }
 
-        file_put_contents("$outputDir/nvr-display.txt", implode("", $output));
-        file_put_contents("$outputDir/index.html", $dwml->display_all($date));
-        file_put_contents("$outputDir/lastUpdate", $date);
+        // Write assets atomically; update lastUpdate last so clients never see partial files
+        write_file_atomic("$outputDir/nvr-display.txt", implode("", $output));
+        $jsOk = write_file_atomic("$outputDir/app.js", $dwml->get_client_script());
+        $htmlOk = write_file_atomic("$outputDir/index.html", $dwml->display_all($date));
+        if ($jsOk && $htmlOk) {
+            write_file_atomic("$outputDir/lastUpdate", $date);
+        }
         sleep(600);
     } else {
         if (!file_exists("$outputDir/index.html")) {

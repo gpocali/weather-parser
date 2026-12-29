@@ -1,7 +1,6 @@
-.git
-.gitattributes
-README.md
-LICENSE
-setup.sh
-migrate-to-docker.sh
-weather-parser.init
+*
+!Dockerfile
+!nginx.conf
+!docker-entrypoint.sh
+!healthcheck.sh
+!weather-parser.php

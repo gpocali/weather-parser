@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Preserve environment overrides before sourcing the config file
+# Preserve environment overrides before loading the config file
 ENV_SERVER_DOMAIN="${SERVER_DOMAIN:-}"
 ENV_SERVER_IP="${SERVER_IP:-}"
 ENV_SSL_PEM_FILE="${SSL_PEM_FILE:-}"
@@ -10,9 +10,133 @@ ENV_SSL_RENEW_DAYS="${SSL_RENEW_DAYS:-}"
 ENV_SSL_FORCE_REFRESH="${SSL_FORCE_REFRESH:-}"
 
 CONFIG_FILE="${WEATHER_CONFIG:-/opt/weather-parser.conf}"
-if [ -f "$CONFIG_FILE" ]; then
-    . "$CONFIG_FILE"
-fi
+NL="$(printf '\n.')"
+NL="${NL%.}"
+CR="$(printf '\r')"
+
+strip_quotes() {
+    _sq_val="$1"
+    # Trim leading whitespace
+    _sq_val="${_sq_val#"${_sq_val%%[! 	]*}"}"
+    case "$_sq_val" in
+        \"*\")
+            _sq_val="${_sq_val#\"}"
+            _sq_val="${_sq_val%\"}"
+            ;;
+        \'*\')
+            _sq_val="${_sq_val#\'}"
+            _sq_val="${_sq_val%\'}"
+            ;;
+        *)
+            # Strip inline comment and trailing whitespace for unquoted values
+            _sq_val="${_sq_val%%#*}"
+            _sq_val="${_sq_val%"${_sq_val##*[! 	]}"}"
+            ;;
+    esac
+    printf '%s' "$_sq_val"
+}
+
+# Safely parse whitelisted KEY=VALUE entries without sourcing/executing the file
+load_config_file() {
+    _cfg_path="$1"
+    [ -f "$_cfg_path" ] || return 0
+    if [ ! -r "$_cfg_path" ]; then
+        echo "Error: Configuration file ${_cfg_path} is not readable by UID $(id -u):$(id -g) (expected group GID 10001)." >&2
+        exit 1
+    fi
+
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="${_line%"$CR"}"
+        _line="${_line#"${_line%%[! 	]*}"}"
+        case "$_line" in
+            ""|\#*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+
+        _key="${_line%%=*}"
+        _key="${_key%"${_key##*[! 	]}"}"
+        _raw_val="${_line#*=}"
+        _val="$(strip_quotes "$_raw_val")"
+
+        case "$_key" in
+            TIMEZONE) TIMEZONE="$_val" ;;
+            OUTPUT_DIR) OUTPUT_DIR="$_val" ;;
+            WEB_PORT) WEB_PORT="$_val" ;;
+            HTTPS_PORT) HTTPS_PORT="$_val" ;;
+            SERVER_DOMAIN) SERVER_DOMAIN="$_val" ;;
+            SERVER_IP) SERVER_IP="$_val" ;;
+            SSL_PEM_FILE) SSL_PEM_FILE="$_val" ;;
+            SSL_CERT_DAYS) SSL_CERT_DAYS="$_val" ;;
+            SSL_RENEW_DAYS) SSL_RENEW_DAYS="$_val" ;;
+            SSL_FORCE_REFRESH) SSL_FORCE_REFRESH="$_val" ;;
+            *) continue ;;
+        esac
+    done < "$_cfg_path"
+}
+
+is_valid_port() {
+    case "$1" in
+        ""|*[!0-9]*) return 1 ;;
+        *)
+            [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+            ;;
+    esac
+}
+
+is_positive_int() {
+    case "$1" in
+        ""|*[!0-9]*) return 1 ;;
+        *)
+            [ "$1" -ge 1 ]
+            ;;
+    esac
+}
+
+is_safe_path() {
+    case "$1" in
+        ""|*" "*|*"	"*|*"$NL"*|*\;*|*\{*|*\}*|*\"*|*\'*)
+            return 1
+            ;;
+        /*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_safe_hostname() {
+    printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
+}
+
+is_safe_ip() {
+    case "$1" in
+        ""|*[!0-9A-Fa-f.:]*)
+            return 1
+            ;;
+        *.*.*.*|*:*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_safe_timezone() {
+    case "$1" in
+        ""|*..*|*[!A-Za-z0-9_/+.-]*)
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+load_config_file "$CONFIG_FILE"
 export WEATHER_CONFIG="$CONFIG_FILE"
 
 TIMEZONE="${TIMEZONE:-US/Eastern}"
@@ -28,13 +152,63 @@ SSL_CERT_DAYS="${SSL_CERT_DAYS:-${ENV_SSL_CERT_DAYS:-365}}"
 SSL_RENEW_DAYS="${SSL_RENEW_DAYS:-${ENV_SSL_RENEW_DAYS:-30}}"
 SSL_FORCE_REFRESH="${SSL_FORCE_REFRESH:-${ENV_SSL_FORCE_REFRESH:-false}}"
 
-# Configure system timezone when available
-if [ -f "/usr/share/zoneinfo/${TIMEZONE}" ]; then
-    ln -sf "/usr/share/zoneinfo/${TIMEZONE}" /etc/localtime
-    echo "${TIMEZONE}" > /etc/timezone
+# Validate configuration inputs to prevent Nginx config or OpenSSL argument injection
+if ! is_valid_port "$HTTPS_PORT"; then
+    echo "Error: Invalid HTTPS_PORT '${HTTPS_PORT}'. Expected an integer between 1 and 65535." >&2
+    exit 1
 fi
 
-mkdir -p "$OUTPUT_DIR" "$CERT_DIR" /run/nginx /etc/nginx/http.d
+if [ -n "$WEB_PORT" ] && ! is_valid_port "$WEB_PORT"; then
+    echo "Error: Invalid WEB_PORT '${WEB_PORT}'. Expected empty or an integer between 1 and 65535." >&2
+    exit 1
+fi
+
+if ! is_positive_int "$SSL_CERT_DAYS"; then
+    echo "Error: Invalid SSL_CERT_DAYS '${SSL_CERT_DAYS}'. Expected a positive integer." >&2
+    exit 1
+fi
+
+if ! is_positive_int "$SSL_RENEW_DAYS"; then
+    echo "Error: Invalid SSL_RENEW_DAYS '${SSL_RENEW_DAYS}'. Expected a positive integer." >&2
+    exit 1
+fi
+
+if ! is_safe_timezone "$TIMEZONE"; then
+    echo "Error: Invalid TIMEZONE '${TIMEZONE}'." >&2
+    exit 1
+fi
+
+if ! is_safe_path "$OUTPUT_DIR"; then
+    echo "Error: Invalid OUTPUT_DIR '${OUTPUT_DIR}'. Expected an absolute path without whitespace or special characters." >&2
+    exit 1
+fi
+
+if [ -n "$SSL_PEM_FILE" ] && ! is_safe_path "$SSL_PEM_FILE"; then
+    echo "Error: Invalid SSL_PEM_FILE '${SSL_PEM_FILE}'. Expected an absolute path without whitespace or special characters." >&2
+    exit 1
+fi
+
+# Configure timezone via TZ env var (compatible with read-only rootfs and musl/PHP tzdata)
+if [ -f "/usr/share/zoneinfo/${TIMEZONE}" ]; then
+    export TZ="${TIMEZONE}"
+else
+    echo "Warning: Timezone '${TIMEZONE}' not found in /usr/share/zoneinfo; defaulting to UTC." >&2
+    export TZ="UTC"
+fi
+
+# Prepare writable runtime directories under /tmp for read-only rootfs Nginx
+mkdir -p /tmp/nginx/conf.d \
+         /tmp/nginx/client_body \
+         /tmp/nginx/proxy \
+         /tmp/nginx/fastcgi \
+         /tmp/nginx/uwsgi \
+         /tmp/nginx/scgi
+chmod 700 /tmp/nginx
+
+if ! mkdir -p "$OUTPUT_DIR" 2>/dev/null || [ ! -w "$OUTPUT_DIR" ]; then
+    echo "Error: OUTPUT_DIR (${OUTPUT_DIR}) is not writable by UID $(id -u):$(id -g). Ensure host bind mount is owned by 10001:10001." >&2
+    exit 1
+fi
 
 is_valid_fqdn() {
     case "$1" in
@@ -42,7 +216,7 @@ is_valid_fqdn() {
             return 1
             ;;
         *.*)
-            return 0
+            is_safe_hostname "$1"
             ;;
         *)
             return 1
@@ -60,18 +234,20 @@ is_container_id() {
 }
 
 detect_server_ip() {
-    if [ -n "${SERVER_IP:-}" ]; then
+    if [ -n "${SERVER_IP:-}" ] && is_safe_ip "$SERVER_IP"; then
         printf '%s' "$SERVER_IP"
         return 0
     fi
     _ip=""
     if command -v ip >/dev/null 2>&1; then
-        _ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
+        _ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
     fi
     if [ -z "$_ip" ]; then
-        _ip=$(hostname -i 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i !~ /^127\./ && $i != "::1") {print $i; exit}}')
+        _ip=$(hostname -i 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i !~ /^127\./ && $i != "::1") {print $i; exit}}' || true)
     fi
-    printf '%s' "$_ip"
+    if is_safe_ip "$_ip"; then
+        printf '%s' "$_ip"
+    fi
 }
 
 detect_server_domain() {
@@ -81,10 +257,10 @@ detect_server_domain() {
     # 1. Reverse DNS (PTR) lookup of the server IP
     if [ -n "$_host_ip" ]; then
         if command -v getent >/dev/null 2>&1; then
-            _candidate=$(getent hosts "$_host_ip" 2>/dev/null | awk '{for(i=2;i<=NF;i++) if($i ~ /\./) {print $i; exit}}' | sed 's/\.$//')
+            _candidate=$(getent hosts "$_host_ip" 2>/dev/null | awk '{for(i=2;i<=NF;i++) if($i ~ /\./) {print $i; exit}}' | sed 's/\.$//' || true)
         fi
         if ! is_valid_fqdn "$_candidate" && command -v nslookup >/dev/null 2>&1; then
-            _candidate=$(nslookup "$_host_ip" 2>/dev/null | awk -F'name = ' 'NF>1 {print $2; exit}' | awk '{print $1}' | sed 's/\.$//')
+            _candidate=$(nslookup "$_host_ip" 2>/dev/null | awk -F'name = ' 'NF>1 {print $2; exit}' | awk '{print $1}' | sed 's/\.$//' || true)
         fi
         if is_valid_fqdn "$_candidate"; then
             printf '%s' "$_candidate"
@@ -103,7 +279,7 @@ detect_server_domain() {
     _short_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
     if [ -n "$_short_host" ] && [ "$_short_host" != "localhost" ] && ! is_container_id "$_short_host"; then
         if [ -f /etc/resolv.conf ]; then
-            _dns_suffix=$(awk '/^(domain|search)[ \t]+/ {print $2; exit}' /etc/resolv.conf 2>/dev/null | sed 's/\.$//')
+            _dns_suffix=$(awk '/^(domain|search)[ \t]+/ {print $2; exit}' /etc/resolv.conf 2>/dev/null | sed 's/\.$//' || true)
             if [ -n "$_dns_suffix" ]; then
                 _candidate="${_short_host}.${_dns_suffix}"
                 if is_valid_fqdn "$_candidate"; then
@@ -112,18 +288,24 @@ detect_server_domain() {
                 fi
             fi
         fi
-        printf '%s' "$_short_host"
-        return 0
+        if is_safe_hostname "$_short_host"; then
+            printf '%s' "$_short_host"
+            return 0
+        fi
     fi
 
     printf '%s' "localhost"
 }
 
 SERVER_IP="$(detect_server_ip)"
-if [ -z "$SERVER_DOMAIN" ]; then
-    SERVER_DOMAIN="$(detect_server_domain)"
-else
+if [ -n "$SERVER_DOMAIN" ]; then
     SERVER_DOMAIN=$(printf '%s' "$SERVER_DOMAIN" | sed 's/\.$//')
+    if ! is_safe_hostname "$SERVER_DOMAIN"; then
+        echo "Warning: Invalid SERVER_DOMAIN '${SERVER_DOMAIN}'; falling back to localhost." >&2
+        SERVER_DOMAIN="localhost"
+    fi
+else
+    SERVER_DOMAIN="$(detect_server_domain)"
 fi
 
 # Resolve combined PEM file path (containing both X.509 certificate/chain and private key)
@@ -131,6 +313,17 @@ if [ -n "$SSL_PEM_FILE" ]; then
     PEM_FILE="$SSL_PEM_FILE"
 else
     PEM_FILE="${CERT_DIR}/server.pem"
+fi
+PEM_DIR="$(dirname -- "$PEM_FILE")"
+
+if ! mkdir -p "$PEM_DIR" 2>/dev/null; then
+    echo "Error: Certificate directory (${PEM_DIR}) cannot be created or accessed by UID $(id -u):$(id -g). Ensure host bind mount is owned by 10001:10001." >&2
+    exit 1
+fi
+
+if [ -f "$PEM_FILE" ] && [ ! -r "$PEM_FILE" ]; then
+    echo "Error: Existing TLS PEM (${PEM_FILE}) is not readable by UID $(id -u):$(id -g). Ensure host bind mount files are owned by 10001:10001." >&2
+    exit 1
 fi
 
 # Validate existing combined PEM file (X.509 certificate, private key match, validity dates, and domain match)
@@ -201,7 +394,7 @@ inspect_certificate() {
                 break;
             }
             if (strpos($pattern, "*.") === 0) {
-                $suffix = substr($pattern, 1); // ".example.com"
+                $suffix = substr($pattern, 1);
                 if (substr($expectedDomain, -strlen($suffix)) === $suffix &&
                     substr_count($expectedDomain, ".") === substr_count($pattern, ".")) {
                     $domainMatches = true;
@@ -229,7 +422,6 @@ inspect_certificate() {
         }
 
         if (!$isSelfSigned) {
-            // Valid CA-signed / external certificate: always apply to the connection
             echo "ACTION=use\nREASON=valid_external_cert\n";
             exit(0);
         }
@@ -259,45 +451,50 @@ inspect_certificate() {
 }
 
 generate_self_signed_cert() {
-    _san="DNS:${SERVER_DOMAIN}"
-    _short="${SERVER_DOMAIN%%.*}"
-    if [ -n "$_short" ] && [ "$_short" != "$SERVER_DOMAIN" ]; then
-        _san="${_san},DNS:${_short}"
-    fi
-    if [ "$SERVER_DOMAIN" != "localhost" ]; then
-        _san="${_san},DNS:localhost"
-    fi
-    _san="${_san},IP:127.0.0.1"
-    if [ -n "${SERVER_IP:-}" ] && [ "$SERVER_IP" != "127.0.0.1" ]; then
-        case "$SERVER_IP" in
-            *.*.*.*|*:*)
-                _san="${_san},IP:${SERVER_IP}"
-                ;;
-        esac
-    fi
+    (
+        umask 077
 
-    _tmp_key="${PEM_FILE}.key.tmp.$$"
-    _tmp_cert="${PEM_FILE}.crt.tmp.$$"
-    _tmp_pem="${PEM_FILE}.tmp.$$"
+        _san="DNS:${SERVER_DOMAIN}"
+        _short="${SERVER_DOMAIN%%.*}"
+        if [ -n "$_short" ] && [ "$_short" != "$SERVER_DOMAIN" ] && is_safe_hostname "$_short"; then
+            _san="${_san},DNS:${_short}"
+        fi
+        if [ "$SERVER_DOMAIN" != "localhost" ]; then
+            _san="${_san},DNS:localhost"
+        fi
+        _san="${_san},IP:127.0.0.1"
+        if [ -n "${SERVER_IP:-}" ] && [ "$SERVER_IP" != "127.0.0.1" ] && is_safe_ip "$SERVER_IP"; then
+            _san="${_san},IP:${SERVER_IP}"
+        fi
 
-    echo "Generating X.509 v3 self-signed TLS PEM for ${SERVER_DOMAIN} (SAN: ${_san}, valid ${SSL_CERT_DAYS} days)..."
-    if ! openssl req -x509 -nodes -days "$SSL_CERT_DAYS" -newkey rsa:2048 \
-        -keyout "$_tmp_key" -out "$_tmp_cert" \
-        -subj "/CN=${SERVER_DOMAIN}" \
-        -addext "basicConstraints=critical,CA:FALSE" \
-        -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
-        -addext "extendedKeyUsage=serverAuth" \
-        -addext "subjectAltName=${_san}" 2>/dev/null; then
-        openssl req -x509 -nodes -days "$SSL_CERT_DAYS" -newkey rsa:2048 \
+        _tmp_key="${PEM_FILE}.key.tmp.$$"
+        _tmp_cert="${PEM_FILE}.crt.tmp.$$"
+        _tmp_pem="${PEM_FILE}.tmp.$$"
+
+        trap 'rm -f "$_tmp_key" "$_tmp_cert" "$_tmp_pem"' EXIT INT TERM
+
+        echo "Generating X.509 v3 ECDSA P-256 self-signed TLS PEM for ${SERVER_DOMAIN} (SAN: ${_san}, valid ${SSL_CERT_DAYS} days)..."
+        if ! openssl req -x509 -nodes -sha256 -days "$SSL_CERT_DAYS" \
+            -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
             -keyout "$_tmp_key" -out "$_tmp_cert" \
             -subj "/CN=${SERVER_DOMAIN}" \
-            -addext "subjectAltName=${_san}"
-    fi
+            -addext "basicConstraints=critical,CA:FALSE" \
+            -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=serverAuth" \
+            -addext "subjectAltName=${_san}" 2>/dev/null; then
+            openssl req -x509 -nodes -sha256 -days "$SSL_CERT_DAYS" \
+                -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                -keyout "$_tmp_key" -out "$_tmp_cert" \
+                -subj "/CN=${SERVER_DOMAIN}" \
+                -addext "subjectAltName=${_san}"
+        fi
 
-    cat "$_tmp_cert" "$_tmp_key" > "$_tmp_pem"
-    chmod 600 "$_tmp_pem"
-    mv -f "$_tmp_pem" "$PEM_FILE"
-    rm -f "$_tmp_key" "$_tmp_cert"
+        cat "$_tmp_cert" "$_tmp_key" > "$_tmp_pem"
+        chmod 600 "$_tmp_pem"
+        mv -f "$_tmp_pem" "$PEM_FILE"
+        rm -f "$_tmp_key" "$_tmp_cert"
+        trap - EXIT INT TERM
+    )
 }
 
 ACTION=""
@@ -306,9 +503,10 @@ BACKUP="0"
 CERT_CN=""
 CERT_NOT_BEFORE=""
 CERT_NOT_AFTER=""
-CERT_SELF_SIGNED=""
+CERT_SELF_SIGNED="1"
 CERT_DOMAIN_MATCH=""
 
+CERT_INFO="$(inspect_certificate)"
 while IFS='=' read -r _k _v; do
     case "$_k" in
         ACTION) ACTION="$_v" ;;
@@ -321,27 +519,41 @@ while IFS='=' read -r _k _v; do
         CERT_DOMAIN_MATCH) CERT_DOMAIN_MATCH="$_v" ;;
     esac
 done <<EOF
-$(inspect_certificate)
+$CERT_INFO
 EOF
+
+if [ -z "$ACTION" ]; then
+    echo "Error: TLS certificate inspection failed." >&2
+    exit 1
+fi
 
 if [ "$ACTION" = "use" ]; then
     echo "Applying existing valid X.509 PEM (${PEM_FILE}, valid ${CERT_NOT_BEFORE} to ${CERT_NOT_AFTER})."
     # If DNS could not resolve a domain name and an existing external cert has a specific domain, use it
     if [ "$SERVER_DOMAIN" = "localhost" ] && [ -n "$CERT_CN" ] && [ "$CERT_CN" != "localhost" ]; then
         case "$CERT_CN" in
-            \**) ;; # Do not use wildcard as redirect target
-            *) SERVER_DOMAIN="$CERT_CN" ;;
+            \**) ;;
+            *)
+                if is_safe_hostname "$CERT_CN"; then
+                    SERVER_DOMAIN="$CERT_CN"
+                fi
+                ;;
         esac
     elif [ "$CERT_DOMAIN_MATCH" = "0" ]; then
         echo "Warning: Existing certificate (${CERT_CN}) does not match resolved server domain (${SERVER_DOMAIN})." >&2
     fi
 else
+    if [ ! -w "$PEM_DIR" ]; then
+        echo "Error: Certificate directory (${PEM_DIR}) is not writable by UID $(id -u):$(id -g). Ensure host bind mount is owned by 10001:10001." >&2
+        exit 1
+    fi
     echo "Refreshing TLS PEM (reason: ${REASON})..."
-    if [ "$BACKUP" = "1" ]; then
+    if [ "$BACKUP" = "1" ] && [ -f "$PEM_FILE" ]; then
         _ts=$(date +%Y%m%d%H%M%S)
-        [ -f "$PEM_FILE" ] && cp -f "$PEM_FILE" "${PEM_FILE}.${REASON}.${_ts}.bak" 2>/dev/null || true
+        (umask 077 && cp -f "$PEM_FILE" "${PEM_FILE}.${REASON}.${_ts}.bak" 2>/dev/null) || true
     fi
     generate_self_signed_cert
+    CERT_SELF_SIGNED="1"
 fi
 
 chmod 600 "$PEM_FILE" 2>/dev/null || true
@@ -361,8 +573,8 @@ else
     REDIRECT_TARGET="https://${REDIRECT_HOST}:${HTTPS_PORT}\$request_uri"
 fi
 
-# Generate Nginx configuration with HTTP-to-HTTPS redirect and HTTPS server
-NGINX_CONF="/etc/nginx/http.d/default.conf"
+# Generate hardened Nginx server configuration under writable /tmp/nginx/conf.d
+NGINX_CONF="/tmp/nginx/conf.d/default.conf"
 : > "$NGINX_CONF"
 
 IPV6_ENABLED=0
@@ -390,27 +602,52 @@ fi
     if [ "$IPV6_ENABLED" = "1" ]; then
         echo "    listen [::]:${HTTPS_PORT} ssl default_server;"
     fi
+    echo "    http2 on;"
     echo "    server_name ${SERVER_DOMAIN};"
     echo ""
     echo "    ssl_certificate ${PEM_FILE};"
     echo "    ssl_certificate_key ${PEM_FILE};"
     echo "    ssl_protocols TLSv1.2 TLSv1.3;"
-    echo "    ssl_ciphers HIGH:!aNULL:!MD5;"
+    echo "    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;"
+    echo "    ssl_prefer_server_ciphers off;"
+    echo "    ssl_ecdh_curve X25519:prime256v1:secp384r1;"
+    echo "    ssl_session_timeout 1d;"
+    echo "    ssl_session_cache shared:SSL:10m;"
+    echo "    ssl_session_tickets off;"
+    echo ""
+    echo "    # Security headers defined together at server level so Nginx does not drop them in child locations"
+    echo "    add_header Cache-Control \"no-cache, no-store, must-revalidate\" always;"
+    echo "    add_header X-Content-Type-Options \"nosniff\" always;"
+    echo "    add_header X-Frame-Options \"SAMEORIGIN\" always;"
+    echo "    add_header Referrer-Policy \"no-referrer\" always;"
+    echo "    add_header Permissions-Policy \"geolocation=(), microphone=(), camera=(), payment=(), usb=()\" always;"
+    echo "    add_header Content-Security-Policy \"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://*.weather.gov https://cdn.star.nesdis.noaa.gov; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; object-src 'none';\" always;"
+    if [ "$CERT_SELF_SIGNED" = "0" ]; then
+        echo "    add_header Strict-Transport-Security \"max-age=31536000\" always;"
+    fi
     echo ""
     echo "    # Redirect plain HTTP requests sent directly to the HTTPS port"
     echo "    error_page 497 =301 ${REDIRECT_TARGET};"
     echo ""
+    echo "    if (\$request_method !~ ^(GET|HEAD)\$) {"
+    echo "        return 405;"
+    echo "    }"
+    echo ""
     echo "    root ${OUTPUT_DIR};"
     echo "    index index.html;"
     echo ""
+    echo "    location ~ /\\. {"
+    echo "        deny all;"
+    echo "        return 404;"
+    echo "    }"
+    echo ""
     echo "    location / {"
     echo "        try_files \$uri \$uri/ =404;"
-    echo "        add_header Cache-Control \"no-cache, no-store, must-revalidate\";"
     echo "    }"
     echo "}"
 } >> "$NGINX_CONF"
 
-nginx -t
+nginx -e /dev/stderr -t
 
 PHP_PID=""
 NGINX_PID=""
@@ -427,7 +664,7 @@ trap cleanup TERM INT QUIT
 php /usr/libexec/weather-parser.php &
 PHP_PID=$!
 
-nginx -g "daemon off;" &
+nginx -e /dev/stderr -g "daemon off;" &
 NGINX_PID=$!
 
 while kill -0 "$PHP_PID" 2>/dev/null && kill -0 "$NGINX_PID" 2>/dev/null; do

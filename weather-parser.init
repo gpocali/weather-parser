@@ -19,6 +19,8 @@ GIT_REPO="${GIT_REPO:-https://github.com/gpocali/weather-parser.git}"
 REPO_DIR="/etc/weather-parser"
 CONTAINER_NAME="weather-parser"
 IMAGE_NAME="weather-parser:latest"
+CONTAINER_UID=10001
+CONTAINER_GID=10001
 
 depend() {
     need net docker
@@ -106,10 +108,18 @@ start() {
 
     mkdir -p "$OUTPUT_DIR" "$SSL_CERT_DIR"
 
+    # Enforce least-privilege host bind-mount ownership/permissions for non-root container (UID/GID 10001)
+    chown "root:${CONTAINER_GID}" "$CONFIG_FILE" && chmod 640 "$CONFIG_FILE"
+    chown -R "${CONTAINER_UID}:${CONTAINER_GID}" "$OUTPUT_DIR" "$SSL_CERT_DIR"
+    chmod 700 "$SSL_CERT_DIR"
+    if [ -f "$SSL_CERT_DIR/server.pem" ]; then
+        chmod 600 "$SSL_CERT_DIR/server.pem"
+    fi
+
     if ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
         if [ -f "$REPO_DIR/Dockerfile" ]; then
             einfo "Building Docker image $IMAGE_NAME from $REPO_DIR..."
-            if ! docker build -t "$IMAGE_NAME" "$REPO_DIR"; then
+            if ! docker build --pull -t "$IMAGE_NAME" "$REPO_DIR"; then
                 eerror "Failed to build Docker image $IMAGE_NAME"
                 eend 1
                 return 1
@@ -123,25 +133,48 @@ start() {
 
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
-    local resolved_domain resolved_ip
+    local resolved_domain resolved_ip need_priv_ports=0
     resolved_domain="${SERVER_DOMAIN:-$(detect_server_domain)}"
     resolved_ip="$(detect_host_ip)"
 
-    PORT_ARGS="-p ${HTTPS_PORT}:${HTTPS_PORT}"
-    if [ -n "$WEB_PORT" ] && [ "$WEB_PORT" != "$HTTPS_PORT" ]; then
-        PORT_ARGS="$PORT_ARGS -p ${WEB_PORT}:${WEB_PORT}"
-    fi
+    case "$HTTPS_PORT" in
+        ""|*[!0-9]*) ;;
+        *) [ "$HTTPS_PORT" -lt 1024 ] && need_priv_ports=1 ;;
+    esac
+    case "$WEB_PORT" in
+        ""|*[!0-9]*) ;;
+        *) [ "$WEB_PORT" -lt 1024 ] && need_priv_ports=1 ;;
+    esac
 
-    docker run -d \
+    set -- \
         --name "$CONTAINER_NAME" \
         --hostname "$resolved_domain" \
         --restart unless-stopped \
-        $PORT_ARGS \
+        --read-only \
+        --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+        --cap-drop=ALL \
+        --security-opt=no-new-privileges:true \
+        --pids-limit=64 \
+        --memory=256m \
+        --log-driver=json-file \
+        --log-opt max-size=10m \
+        --log-opt max-file=3
+
+    if [ "$need_priv_ports" = "1" ]; then
+        set -- "$@" --sysctl net.ipv4.ip_unprivileged_port_start=0
+    fi
+
+    set -- "$@" -p "${HTTPS_PORT}:${HTTPS_PORT}"
+    if [ -n "$WEB_PORT" ] && [ "$WEB_PORT" != "$HTTPS_PORT" ]; then
+        set -- "$@" -p "${WEB_PORT}:${WEB_PORT}"
+    fi
+
+    docker run -d "$@" \
         -e "SERVER_DOMAIN=${resolved_domain}" \
         -e "SERVER_IP=${resolved_ip}" \
-        -v "$CONFIG_FILE:/opt/weather-parser.conf:ro" \
-        -v "$SSL_CERT_DIR:/etc/weather-parser/certs" \
-        -v "$OUTPUT_DIR:$OUTPUT_DIR" \
+        -v "${CONFIG_FILE}:/opt/weather-parser.conf:ro" \
+        -v "${SSL_CERT_DIR}:/etc/weather-parser/certs" \
+        -v "${OUTPUT_DIR}:${OUTPUT_DIR}" \
         "$IMAGE_NAME" >/dev/null
 
     eend $?
@@ -196,7 +229,7 @@ update() {
         fi
 
         einfo "Rebuilding Docker image $IMAGE_NAME..."
-        if ! docker build -t "$IMAGE_NAME" "$REPO_DIR"; then
+        if ! docker build --pull -t "$IMAGE_NAME" "$REPO_DIR"; then
             eerror "Docker image build failed."
             eend 1
             return 1

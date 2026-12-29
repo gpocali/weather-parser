@@ -6,13 +6,13 @@ This tool is highly optimized for NAS environments and Alpine Linux hosts, provi
 
 ## ✨ Features
 
-* **Dockerized Runtime:** Packages PHP, Nginx, and OpenSSL inside an Alpine-based container (`weather-parser:latest`) for consistent operation across hosts and upgrades.
-* **HTTPS with Automatic Redirect:** Serves the dashboard and text output over HTTPS via Nginx and automatically redirects HTTP requests (and plain HTTP requests sent to the HTTPS port) to HTTPS.
+* **Dockerized Hardened Runtime:** Packages PHP 8.5, Nginx, OpenSSL, and `tini` inside an **Alpine Linux 3.25** container (`weather-parser:latest`) running as a dedicated non-root user (`UID/GID 10001`) with a read-only root filesystem, dropped Linux capabilities (`--cap-drop=ALL`), `no-new-privileges`, resource limits, and a built-in HTTPS healthcheck.
+* **HTTPS & Strict Web Security:** Serves the dashboard and text output over HTTPS (HTTP/2, TLS 1.2/1.3 with modern AEAD ciphers) via Nginx, automatically redirects HTTP requests (and plain HTTP requests sent to the HTTPS port) to HTTPS, enforces strict Content Security Policy (self-contained CSS and externalized `app.js` with no external CDN scripts/styles), and sends security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, plus HSTS when using a CA-signed certificate).
 * **Persistent Storage Outside the Container:** Configuration (`/opt/weather-parser.conf`) and TLS certificates (`/opt/weather-parser/certs`) live on the host so settings and certificates survive reboots, container recreations, and image rebuilds.
 * **Auto-Refreshed X.509 or Custom TLS PEM:** On every container start, validates any existing combined PEM file (X.509 certificate and private key: format, key match, validity dates, and domain match). Valid CA-signed/custom PEM certificates are applied directly; missing, invalid, expired, expiring-soon, or mismatched self-signed certificates are automatically refreshed for the server's DNS domain name.
 * **Server DNS Domain Matching:** Automatically resolves the host's DNS domain name (via reverse DNS PTR lookup, FQDN, or `/etc/resolv.conf` search domain) and configures both the TLS certificate (`CN` and `SAN`) and Nginx (`server_name` and HTTPS redirects) to match it.
 * **Native OpenRC Integration:** Managed via Alpine's `rc-service weather-parser` init script with automatic `docker` dependency ordering and Alpine `lbu` tracking support.
-* **Multi-Format Output:** Generates a Bootstrap-styled web page (`index.html`), live refresh timestamp (`lastUpdate`), and plain-text output (`nvr-display.txt`).
+* **Multi-Format Output:** Generates a self-contained responsive web page (`index.html` + `app.js`), live refresh timestamp (`lastUpdate`), and plain-text output (`nvr-display.txt`).
 * **Current-Day Air Quality Index (AQI):** Displays today's US EPA AQI with official 6-tier AirNow color coding (Good through Hazardous), health guidance, primary pollutant, and a visual scale bar. Uses the official AirNow API when `AIRNOW_API_KEY` is configured, and automatically falls back to the keyless Open-Meteo US EPA AQI API out of the box.
 
 ## 📋 Prerequisites
@@ -94,9 +94,9 @@ You can view the dashboard at `https://<YOUR_HOST_IP>:8443` (or `http://<YOUR_HO
 On every container startup, `docker-entrypoint.sh` resolves the server's DNS domain name (or uses `SERVER_DOMAIN` if set in `/opt/weather-parser.conf`), configures Nginx `server_name` and HTTP-to-HTTPS redirects for that domain, and validates the certificate in `SSL_CERT_DIR` (`/opt/weather-parser/certs`):
 
 * **Existing CA-signed / custom PEM certificates:** Place a single combined PEM file containing both the X.509 certificate (or full chain) and its private key at `/opt/weather-parser/certs/server.pem` (or set a custom container path via `SSL_PEM_FILE`). If valid X.509 with valid dates and a matching private key, the existing PEM is applied directly to the HTTPS connection.
-* **Auto-generated self-signed PEM:** If no valid PEM is present—or if an existing self-signed certificate is expired, not yet valid, expiring within 30 days (`SSL_RENEW_DAYS`), missing a SAN, or does not match the resolved server DNS domain—a fresh X.509 v3 certificate and private key (valid for 365 days by default, `SSL_CERT_DAYS`) are generated automatically and saved into `server.pem` with the server's DNS domain in `CN` and `subjectAltName`.
+* **Auto-generated self-signed PEM:** If no valid PEM is present—or if an existing self-signed certificate is expired, not yet valid, expiring within 30 days (`SSL_RENEW_DAYS`), missing a SAN, or does not match the resolved server DNS domain—a fresh X.509 v3 ECDSA P-256 certificate and private key (valid for 365 days by default, `SSL_CERT_DAYS`) are generated automatically and saved into `server.pem` with the server's DNS domain in `CN` and `subjectAltName`.
 
-To use your own certificate (for example, from an internal CA or Let's Encrypt), combine your certificate chain and private key into `/opt/weather-parser/certs/server.pem` (with `chmod 600`) and restart the service:
+To use your own certificate (for example, from an internal CA or Let's Encrypt), combine your certificate chain and private key into `/opt/weather-parser/certs/server.pem` (with `chmod 600`) and restart the service. The OpenRC init script automatically sets the required ownership and permissions for `/opt/weather-parser.conf` (`root:10001`, `0640`), `SSL_CERT_DIR` (`10001:10001`, `0700` with `0600` PEM), and `OUTPUT_DIR` (`10001:10001`):
 
 ```bash
 cat fullchain.pem privkey.pem > /opt/weather-parser/certs/server.pem
